@@ -26,7 +26,12 @@ public enum AuthState: Equatable {
 /// and hardware-backed session persistence via native iOS Keychain.
 @MainActor
 public final class AuthViewModel: ObservableObject {
-    public static let shared = AuthViewModel()
+    public static let shared = AuthViewModel(
+        keychainStore: KeychainStore.shared,
+        apiService: StoryAPIService(),
+        userDefaults: .standard,
+        isSharedInstance: true
+    )
 
     @Published public var authState: AuthState = .checkingSession
     @Published public var currentUser: UserSession? = nil
@@ -35,16 +40,48 @@ public final class AuthViewModel: ObservableObject {
 
     private let keychain: KeychainStoring
     private let apiService: StoryAPIServiceProtocol
+    private let userDefaults: UserDefaults
+    private let isSharedInstance: Bool
+    private weak var pairedAuthManager: AuthManager?
     private let sessionKeychainKey = "userSession"
     private let sessionDefaultsKey = "fable_persisted_session_v1"
 
     public convenience init(keychain: KeychainStore? = nil, apiService: StoryAPIServiceProtocol = StoryAPIService()) {
-        self.init(keychainStore: keychain ?? .shared, apiService: apiService)
+        self.init(
+            keychainStore: keychain ?? .shared,
+            apiService: apiService,
+            userDefaults: .standard,
+            isSharedInstance: false
+        )
     }
 
-    init(keychainStore: KeychainStoring, apiService: StoryAPIServiceProtocol = StoryAPIService()) {
+    init(
+        keychainStore: KeychainStoring,
+        apiService: StoryAPIServiceProtocol = StoryAPIService(),
+        userDefaults: UserDefaults = .standard,
+        pairedAuthManager: AuthManager? = nil,
+        isSharedInstance: Bool = false
+    ) {
         self.keychain = keychainStore
         self.apiService = apiService
+        self.userDefaults = userDefaults
+        self.pairedAuthManager = pairedAuthManager
+        self.isSharedInstance = isSharedInstance
+    }
+
+    public static func makeIsolated(
+        keychainStore: KeychainStoring = EphemeralKeychainStore(),
+        apiService: StoryAPIServiceProtocol = StoryAPIService(),
+        userDefaults: UserDefaults,
+        pairedAuthManager: AuthManager? = nil
+    ) -> AuthViewModel {
+        AuthViewModel(
+            keychainStore: keychainStore,
+            apiService: apiService,
+            userDefaults: userDefaults,
+            pairedAuthManager: pairedAuthManager,
+            isSharedInstance: false
+        )
     }
 
     /// Verifies existing credentials stored securely in the iOS Keychain.
@@ -54,10 +91,10 @@ public final class AuthViewModel: ObservableObject {
 
         guard let sessionData = keychain.readData(key: sessionKeychainKey) else {
             // Check legacy fallback from UserDefaults if transitioning
-            if let legacyData = UserDefaults.standard.data(forKey: sessionDefaultsKey),
+            if let legacyData = userDefaults.data(forKey: sessionDefaultsKey),
                let legacySession = try? JSONDecoder().decode(UserSession.self, from: legacyData) {
                 guard legacySession.isGuest || hasServerAccessToken else {
-                    UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+                    userDefaults.removeObject(forKey: sessionDefaultsKey)
                     keychain.deleteData(key: sessionKeychainKey)
                     keychain.deleteAccessToken()
                     self.currentUser = nil
@@ -67,9 +104,9 @@ public final class AuthViewModel: ObservableObject {
                 // Move legacy sessions to Keychain when it is available.
                 if let encoded = try? JSONEncoder().encode(legacySession) {
                     if keychain.saveData(key: sessionKeychainKey, data: encoded) {
-                        UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+                        userDefaults.removeObject(forKey: sessionDefaultsKey)
                     } else if !legacySession.isGuest {
-                        UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+                        userDefaults.removeObject(forKey: sessionDefaultsKey)
                         self.currentUser = nil
                         self.authState = .signedOut
                         return
@@ -193,7 +230,12 @@ public final class AuthViewModel: ObservableObject {
     public func logout() {
         keychain.deleteData(key: sessionKeychainKey)
         keychain.deleteAccessToken()
-        AuthManager.shared.signOut()
+        userDefaults.removeObject(forKey: sessionDefaultsKey)
+        if isSharedInstance {
+            AuthManager.shared.signOut()
+        } else {
+            pairedAuthManager?.signOut()
+        }
         self.currentUser = nil
         self.authState = .signedOut
         self.errorMessage = nil
@@ -230,7 +272,11 @@ public final class AuthViewModel: ObservableObject {
     }
 
     private func syncToAuthManager(session: UserSession) {
-        AuthManager.shared.acceptSession(session)
+        if isSharedInstance {
+            AuthManager.shared.acceptSession(session)
+        } else {
+            pairedAuthManager?.acceptSession(session)
+        }
     }
 
     @discardableResult
@@ -239,15 +285,15 @@ public final class AuthViewModel: ObservableObject {
             let data = try JSONEncoder().encode(session)
             if session.isGuest {
                 if keychain.saveData(key: sessionKeychainKey, data: data) {
-                    UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+                    userDefaults.removeObject(forKey: sessionDefaultsKey)
                 } else {
-                    UserDefaults.standard.set(data, forKey: sessionDefaultsKey)
+                    userDefaults.set(data, forKey: sessionDefaultsKey)
                 }
                 keychain.deleteAccessToken()
                 currentUser = session
                 authState = .signedIn(session)
                 errorMessage = nil
-                AuthManager.shared.acceptSession(session)
+                syncToAuthManager(session: session)
                 return true
             }
 
@@ -265,11 +311,11 @@ public final class AuthViewModel: ObservableObject {
                 return false
             }
 
-            UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+            userDefaults.removeObject(forKey: sessionDefaultsKey)
             currentUser = session
             authState = .signedIn(session)
             errorMessage = nil
-            AuthManager.shared.acceptSession(session)
+            syncToAuthManager(session: session)
             return true
         } catch {
             errorMessage = "Failed to store the local session securely."
@@ -280,12 +326,14 @@ public final class AuthViewModel: ObservableObject {
     private func failSecurePersistence(message: String) {
         keychain.deleteData(key: sessionKeychainKey)
         keychain.deleteAccessToken()
-        UserDefaults.standard.removeObject(forKey: sessionDefaultsKey)
+        userDefaults.removeObject(forKey: sessionDefaultsKey)
         currentUser = nil
         authState = .signedOut
         errorMessage = message
-        if keychain === KeychainStore.shared {
+        if isSharedInstance {
             AuthManager.shared.clearLocalSession()
+        } else {
+            pairedAuthManager?.clearLocalSession()
         }
     }
 

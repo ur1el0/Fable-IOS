@@ -159,3 +159,44 @@ public final class KeychainStore: KeychainStoring {
         return SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
     }
 }
+
+/// Isolated in-memory Keychain implementation for diagnostics and unit tests
+/// so verification never mutates or clears the live user's hardware Keychain items.
+public final class EphemeralKeychainStore: KeychainStoring {
+    private var storage: [String: Data] = [:]
+    private var accessToken: String?
+
+    public init() {}
+
+    @discardableResult
+    public func saveAccessToken(_ token: String) -> Bool {
+        accessToken = token
+        return true
+    }
+
+    public func readAccessToken() -> String? {
+        accessToken
+    }
+
+    @discardableResult
+    public func deleteAccessToken() -> Bool {
+        accessToken = nil
+        return true
+    }
+
+    @discardableResult
+    public func saveData(key: String, data: Data) -> Bool {
+        storage[key] = data
+        return true
+    }
+
+    public func readData(key: String) -> Data? {
+        storage[key]
+    }
+
+    @discardableResult
+    public func deleteData(key: String) -> Bool {
+        storage.removeValue(forKey: key)
+        return true
+    }
+}

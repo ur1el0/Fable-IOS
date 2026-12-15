@@ -18,6 +18,7 @@ from core.settings import (
     validate_runtime_configuration,
 )
 from api.v1.api import api_router
+from api.v1.endpoints import public_share
 from services.text_parser import extract_chapters_from_text
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault(
                 "Content-Security-Policy",
                 "default-src 'none'; frame-ancestors 'none'",
+            )
+        elif request.url.path.startswith("/s/") or request.url.path.startswith("/u/"):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; frame-ancestors 'none'",
             )
         if request.url.path.startswith("/api/v1/auth") or request.url.path.startswith("/api/v1/shelf"):
             response.headers["Cache-Control"] = "no-store"
@@ -110,6 +116,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(public_share.router)
 
 __all__ = ["app", "init_db", "get_db", "DB_PATH", "extract_chapters_from_text", "limiter"]
 

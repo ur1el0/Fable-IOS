@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 public struct ShelfTests {
@@ -45,3 +46,4 @@ public struct ShelfTests {
         return (passed, total, failures)
     }
 }
+#endif

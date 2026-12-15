@@ -336,6 +336,34 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         self.session = URLSession(configuration: config)
     }
 
+    public nonisolated static func allowsCustomBaseURL(
+        _ url: URL,
+        requirePublicHTTPS: Bool
+    ) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host,
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil,
+              url.query == nil,
+              url.fragment == nil else {
+            return false
+        }
+        if requirePublicHTTPS {
+            return PublicHTTPSURLPolicy.allows(url)
+        }
+        return true
+    }
+
+    private nonisolated static var enforcesPublicHTTPSBaseURL: Bool {
+        #if !DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
     public nonisolated static func resolvedBaseURL(
         explicitBaseURL: URL? = nil,
         defaults: UserDefaults = .standard
@@ -348,14 +376,24 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
            !custom.isEmpty {
             if custom.contains(".app.lhr.life") || custom.contains("fd6e:") {
                 defaults.removeObject(forKey: customBaseURLDefaultsKey)
-            } else if let customURL = URL(string: normalizeBaseURLString(custom)) {
+            } else if let customURL = URL(string: normalizeBaseURLString(custom)),
+                      allowsCustomBaseURL(customURL, requirePublicHTTPS: enforcesPublicHTTPSBaseURL) {
                 return customURL
+            } else if enforcesPublicHTTPSBaseURL {
+                defaults.removeObject(forKey: customBaseURLDefaultsKey)
             }
         }
         let infoBaseURL = Bundle.main.object(forInfoDictionaryKey: "FABLE_API_BASE_URL") as? String
         let configuredBaseURL = ProcessInfo.processInfo.environment["FABLE_API_BASE_URL"] ?? infoBaseURL
-        return configuredBaseURL.flatMap { URL(string: $0) }
-            ?? URL(string: "http://127.0.0.1:8001/api/v1")!
+        if let configuredURL = configuredBaseURL.flatMap({ URL(string: $0) }),
+           allowsCustomBaseURL(configuredURL, requirePublicHTTPS: enforcesPublicHTTPSBaseURL) {
+            return configuredURL
+        }
+        #if !DEBUG
+        return URL(string: cloudRenderBaseURLString)!
+        #else
+        return URL(string: "http://127.0.0.1:8001/api/v1")!
+        #endif
     }
 
     public nonisolated static func normalizeBaseURLString(_ rawValue: String) -> String {
@@ -384,7 +422,8 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         let normalized = normalizeBaseURLString(rawValue)
         if normalized.isEmpty {
             defaults.removeObject(forKey: customBaseURLDefaultsKey)
-        } else if let url = URL(string: normalized), url.scheme != nil, url.host != nil {
+        } else if let url = URL(string: normalized),
+                  allowsCustomBaseURL(url, requirePublicHTTPS: enforcesPublicHTTPSBaseURL) {
             defaults.set(normalized, forKey: customBaseURLDefaultsKey)
         }
         return resolvedBaseURL(defaults: defaults)
@@ -433,7 +472,12 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         var storyIDs = Set<UUID>()
 
         while true {
-            var components = URLComponents(url: baseURL.appendingPathComponent("stories"), resolvingAgainstBaseURL: true)!
+            guard var components = URLComponents(
+                url: baseURL.appendingPathComponent("stories"),
+                resolvingAgainstBaseURL: true
+            ) else {
+                throw URLError(.badURL)
+            }
             var queryItems = [
                 URLQueryItem(name: "limit", value: String(pageSize)),
                 URLQueryItem(name: "offset", value: String(offset))
@@ -555,10 +599,12 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
     }
 
     private func fetchPublicCatalogStories(endpointComponent: String, topic: String? = nil, search: String? = nil, sort: String? = nil) async throws -> [Story] {
-        var components = URLComponents(
+        guard var components = URLComponents(
             url: baseURL.appendingPathComponent("public").appendingPathComponent(endpointComponent),
             resolvingAgainstBaseURL: true
-        )!
+        ) else {
+            throw URLError(.badURL)
+        }
         var queryItems: [URLQueryItem] = []
         if let topic, topic != "All" { queryItems.append(URLQueryItem(name: "topic", value: topic)) }
         if let search, !search.isEmpty { queryItems.append(URLQueryItem(name: "search", value: search)) }
@@ -623,13 +669,15 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         } else if sourceProvider == "GUTENBERG" {
             throw URLError(.badURL)
         } else if sourceProvider == "STANDARD_EBOOKS", let providerId, !providerId.isEmpty {
-            var components = URLComponents(
+            guard var components = URLComponents(
                 url: baseURL
                     .appendingPathComponent("public")
                     .appendingPathComponent("standard-ebooks")
                     .appendingPathComponent("chapters"),
                 resolvingAgainstBaseURL: true
-            )!
+            ) else {
+                throw URLError(.badURL)
+            }
             components.queryItems = [URLQueryItem(name: "book_id", value: providerId)]
             guard let url = components.url else { throw URLError(.badURL) }
             let (data, response) = try await session.data(for: Self.providerRequest(for: url))
@@ -684,7 +732,9 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         }
 
         // 2. Direct upstream fallback if backend proxy is offline or unreachable
-        var components = URLComponents(string: "https://api.mangadex.org/manga")!
+        guard var components = URLComponents(string: "https://api.mangadex.org/manga") else {
+            throw URLError(.badURL)
+        }
         var queryItems = [
             URLQueryItem(name: "limit", value: "20"),
             URLQueryItem(name: "includes[]", value: "cover_art"),
@@ -780,7 +830,9 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         }
 
         // 2. Direct upstream fallback if backend proxy is offline or unreachable
-        var components = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed")!
+        guard var components = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed") else {
+            throw URLError(.badURL)
+        }
         components.queryItems = [
             URLQueryItem(name: "translatedLanguage[]", value: "en"),
             URLQueryItem(name: "order[chapter]", value: "asc"),
@@ -802,8 +854,8 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         }
 
         // Fallback: If no direct chapters exist, allow external publisher links
-        if chaptersData.isEmpty {
-            var fallbackComponents = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed")!
+        if chaptersData.isEmpty,
+           var fallbackComponents = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed") {
             fallbackComponents.queryItems = [
                 URLQueryItem(name: "translatedLanguage[]", value: "en"),
                 URLQueryItem(name: "order[chapter]", value: "asc"),
@@ -923,7 +975,12 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
     }
 
     public func fetchShelf(deviceId: UUID, token: String) async throws -> [ShelfSyncItem] {
-        var components = URLComponents(url: baseURL.appendingPathComponent("shelf"), resolvingAgainstBaseURL: true)!
+        guard var components = URLComponents(
+            url: baseURL.appendingPathComponent("shelf"),
+            resolvingAgainstBaseURL: true
+        ) else {
+            throw URLError(.badURL)
+        }
         components.queryItems = [URLQueryItem(name: "deviceId", value: deviceId.uuidString)]
         guard let targetURL = components.url else { throw URLError(.badURL) }
         var request = URLRequest(url: targetURL)

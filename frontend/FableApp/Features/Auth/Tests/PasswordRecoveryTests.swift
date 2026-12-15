@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 @MainActor
@@ -74,3 +75,4 @@ public struct PasswordRecoveryTests {
         return (passed, total, failures)
     }
 }
+#endif
