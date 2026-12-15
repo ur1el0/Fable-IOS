@@ -3,12 +3,19 @@ import Combine
 
 @MainActor
 public final class AuthManager: ObservableObject {
-    public static let shared = AuthManager()
+    public static let shared = AuthManager(
+        apiService: StoryAPIService(),
+        keychainStore: KeychainStore.shared,
+        userDefaults: .standard,
+        isSharedInstance: true
+    )
 
     private let sessionStorageKey = "fable_persisted_session_v1"
     private let pendingProfileKeyPrefix = "fable_pending_profile_"
     private let apiService: StoryAPIServiceProtocol
     private let keychain: KeychainStoring
+    private let userDefaults: UserDefaults
+    private let isSharedInstance: Bool
 
     @Published public private(set) var currentSession: UserSession?
     @Published public private(set) var isAuthenticated: Bool = false
@@ -17,16 +24,38 @@ public final class AuthManager: ObservableObject {
     @Published public var isLoading: Bool = false
 
     public convenience init(apiService: StoryAPIServiceProtocol = StoryAPIService()) {
-        self.init(apiService: apiService, keychainStore: KeychainStore.shared)
+        self.init(
+            apiService: apiService,
+            keychainStore: KeychainStore.shared,
+            userDefaults: .standard,
+            isSharedInstance: false
+        )
     }
 
     init(
         apiService: StoryAPIServiceProtocol = StoryAPIService(),
-        keychainStore: KeychainStoring
+        keychainStore: KeychainStoring,
+        userDefaults: UserDefaults = .standard,
+        isSharedInstance: Bool = false
     ) {
         self.apiService = apiService
         self.keychain = keychainStore
+        self.userDefaults = userDefaults
+        self.isSharedInstance = isSharedInstance
         restoreSession()
+    }
+
+    public static func makeIsolated(
+        apiService: StoryAPIServiceProtocol = StoryAPIService(),
+        keychainStore: KeychainStoring = EphemeralKeychainStore(),
+        userDefaults: UserDefaults
+    ) -> AuthManager {
+        AuthManager(
+            apiService: apiService,
+            keychainStore: keychainStore,
+            userDefaults: userDefaults,
+            isSharedInstance: false
+        )
     }
 
     // MARK: - Session Restoration
@@ -37,7 +66,7 @@ public final class AuthManager: ObservableObject {
             return
         }
 
-        guard let data = UserDefaults.standard.data(forKey: sessionStorageKey) else {
+        guard let data = userDefaults.data(forKey: sessionStorageKey) else {
             return
         }
         do {
@@ -45,20 +74,20 @@ public final class AuthManager: ObservableObject {
             guard session.isGuest || hasServerAccessToken else {
                 keychain.deleteData(key: "userSession")
                 keychain.deleteAccessToken()
-                UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+                userDefaults.removeObject(forKey: sessionStorageKey)
                 return
             }
             if let encoded = try? JSONEncoder().encode(session) {
                 if keychain.saveData(key: "userSession", data: encoded) {
-                    UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+                    userDefaults.removeObject(forKey: sessionStorageKey)
                 } else if !session.isGuest {
-                    UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+                    userDefaults.removeObject(forKey: sessionStorageKey)
                     return
                 }
             }
             restore(session)
         } catch {
-            UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+            userDefaults.removeObject(forKey: sessionStorageKey)
         }
     }
 
@@ -100,9 +129,9 @@ public final class AuthManager: ObservableObject {
             if session.isGuest {
                 // Guest metadata has no credentials and remains usable without Keychain access.
                 if keychain.saveData(key: "userSession", data: data) {
-                    UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+                    userDefaults.removeObject(forKey: sessionStorageKey)
                 } else {
-                    UserDefaults.standard.set(data, forKey: sessionStorageKey)
+                    userDefaults.set(data, forKey: sessionStorageKey)
                 }
                 keychain.deleteAccessToken()
                 acceptSession(session)
@@ -123,7 +152,7 @@ public final class AuthManager: ObservableObject {
                 return false
             }
 
-            UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+            userDefaults.removeObject(forKey: sessionStorageKey)
             acceptSession(session)
             return true
         } catch {
@@ -135,7 +164,7 @@ public final class AuthManager: ObservableObject {
     private func failSecurePersistence(message: String) {
         clearLocalSession()
         authErrorMessage = message
-        if self === Self.shared {
+        if isSharedInstance {
             AuthViewModel.shared.adoptSignedOutState()
         }
     }
@@ -143,7 +172,7 @@ public final class AuthManager: ObservableObject {
     func clearLocalSession() {
         keychain.deleteData(key: "userSession")
         keychain.deleteAccessToken()
-        UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+        userDefaults.removeObject(forKey: sessionStorageKey)
         currentSession = nil
         isAuthenticated = false
         isGuestMode = false
@@ -155,7 +184,9 @@ public final class AuthManager: ObservableObject {
         isAuthenticated = true
         isGuestMode = session.isGuest
         authErrorMessage = nil
-        AuthViewModel.shared.adoptSession(session)
+        if isSharedInstance {
+            AuthViewModel.shared.adoptSession(session)
+        }
     }
 
     public func signIn(email: String, password: String) async -> Bool {
@@ -242,7 +273,7 @@ public final class AuthManager: ObservableObject {
         let request = ProfileUpdateRequest(name: session.name, handle: session.handle, bio: session.bio)
         let pendingKey = pendingProfileKeyPrefix + session.id.uuidString
         if let data = try? JSONEncoder().encode(request) {
-            UserDefaults.standard.set(data, forKey: pendingKey)
+            userDefaults.set(data, forKey: pendingKey)
         }
         guard let token = keychain.readAccessToken() else {
             authErrorMessage = "Profile saved locally. It will sync after the next sign in."
@@ -256,12 +287,12 @@ public final class AuthManager: ObservableObject {
                 updatedSession.avatarName = customAvatar
             }
             guard persistSession(updatedSession, accessToken: token) else { return false }
-            UserDefaults.standard.removeObject(forKey: pendingKey)
+            userDefaults.removeObject(forKey: pendingKey)
             authErrorMessage = nil
             return true
         } catch let error as APIRequestError {
             _ = persistSession(previousSession, accessToken: token)
-            UserDefaults.standard.removeObject(forKey: pendingKey)
+            userDefaults.removeObject(forKey: pendingKey)
             authErrorMessage = error.message
             return false
         } catch {
@@ -292,29 +323,31 @@ public final class AuthManager: ObservableObject {
 
     private func clearLocalSessionState(for userId: UUID?) {
         if let userId {
-            UserDefaults.standard.removeObject(forKey: pendingProfileKeyPrefix + userId.uuidString)
+            userDefaults.removeObject(forKey: pendingProfileKeyPrefix + userId.uuidString)
         }
         keychain.deleteData(key: "userSession")
         keychain.deleteAccessToken()
-        UserDefaults.standard.removeObject(forKey: sessionStorageKey)
+        userDefaults.removeObject(forKey: sessionStorageKey)
         self.currentSession = nil
         self.isAuthenticated = false
         self.isGuestMode = false
         self.authErrorMessage = nil
-        AuthViewModel.shared.adoptSignedOutState()
+        if isSharedInstance {
+            AuthViewModel.shared.adoptSignedOutState()
+        }
     }
 
     public func syncPendingProfile() async {
         guard let session = currentSession, !session.isGuest,
               let token = keychain.readAccessToken() else { return }
         let pendingKey = pendingProfileKeyPrefix + session.id.uuidString
-        guard let data = UserDefaults.standard.data(forKey: pendingKey),
+        guard let data = userDefaults.data(forKey: pendingKey),
               let request = try? JSONDecoder().decode(ProfileUpdateRequest.self, from: data) else { return }
 
         do {
             let user = try await apiService.updateProfile(request, token: token)
             _ = persistSession(makeSession(from: user), accessToken: token)
-            UserDefaults.standard.removeObject(forKey: pendingKey)
+            userDefaults.removeObject(forKey: pendingKey)
         } catch {
             authErrorMessage = "Profile update remains queued while the backend is unavailable."
         }

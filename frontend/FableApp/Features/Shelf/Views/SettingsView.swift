@@ -10,10 +10,12 @@ public struct SettingsView: View {
     @State private var imageCacheMessage: String?
     @State private var navigateToProfile: Bool = false
     @State private var isShowingSignOutAlert: Bool = false
+    #if DEBUG
     @State private var isShowingDiagnostics: Bool = false
     @State private var isShowingServerConfig: Bool = false
     @State private var customServerInput: String = StoryAPIService.resolvedBaseURL().absoluteString
     @State private var currentServerURLString: String = StoryAPIService.resolvedBaseURL().absoluteString
+    #endif
     
     public init() {}
 
@@ -307,7 +309,8 @@ public struct SettingsView: View {
                                 .shadow(color: Color.black.opacity(0.03), radius: 6, y: 2)
                             }
                             
-                            // System Diagnostics & Verification Section
+                            #if DEBUG
+                            // System Diagnostics & Verification Section (Debug Builds Only)
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("SYSTEM DIAGNOSTICS & VERIFICATION")
                                     .fableFont(size: 11, weight: .bold)
@@ -409,6 +412,7 @@ public struct SettingsView: View {
                             } message: {
                                 Text("Enter your Fedora/Mac LAN URL (e.g. http://192.168.1.50:8001/api/v1), an HTTPS tunnel URL, or choose Render Cloud.")
                             }
+                            #endif
                             
                             // Account & Session Section
                             VStack(alignment: .leading, spacing: 10) {
@@ -487,9 +491,11 @@ public struct SettingsView: View {
                 ProfileView()
                     .environmentObject(store)
             }
+            #if DEBUG
             .sheet(isPresented: $isShowingDiagnostics) {
                 SystemDiagnosticsSheet()
             }
+            #endif
             .task {
                 imageCacheSizeInBytes = await DiskImageCache.shared.diskUsageInBytes()
             }

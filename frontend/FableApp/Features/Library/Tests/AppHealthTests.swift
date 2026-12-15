@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import SwiftUI
 import UIKit
@@ -258,3 +259,4 @@ public struct AppHealthTests {
         return (passed, total, failures, reports)
     }
 }
+#endif

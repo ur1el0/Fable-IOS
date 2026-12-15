@@ -4,6 +4,7 @@ import UIKit
 @testable import FableApp
 
 final class FableAppTests: XCTestCase {
+    #if DEBUG
     @MainActor
     func testAppHealthContracts() {
         let result = AppHealthTests.runAllTests()
@@ -52,6 +53,7 @@ final class FableAppTests: XCTestCase {
         XCTAssertTrue(result.failures.isEmpty, "Password recovery test failures: \(result.failures)")
         XCTAssertEqual(result.passed, result.total, "All password recovery assertions must pass")
     }
+    #endif
 
     func testMutedTextMeetsWCAGAAContrastOnLightSurfaces() {
         let lightTraits = UITraitCollection(userInterfaceStyle: .light)

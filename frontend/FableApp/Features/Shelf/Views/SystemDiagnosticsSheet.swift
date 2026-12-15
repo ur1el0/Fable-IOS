@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 
 public struct SystemDiagnosticsSheet: View {
@@ -205,3 +206,4 @@ public struct SystemDiagnosticsSheet: View {
         }
     }
 }
+#endif

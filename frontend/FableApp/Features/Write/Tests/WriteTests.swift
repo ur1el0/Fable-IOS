@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 public struct WriteTests {
@@ -27,3 +28,4 @@ public struct WriteTests {
         return (passed, total, failures)
     }
 }
+#endif

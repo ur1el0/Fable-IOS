@@ -68,6 +68,69 @@ final class AuthSessionPersistenceTests: XCTestCase {
         XCTAssertNil(keychain.readAccessToken())
     }
 
+    @MainActor
+    func testIsolatedAuthInstancesDoNotMutateSharedSingletons() {
+        let suiteName = "fable.test.auth.isolation.\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        let sharedKeychain = KeychainStore.shared
+        let savedLiveSession = makeUserSession()
+        _ = AuthManager.shared.persistSession(savedLiveSession, accessToken: "live-server-token")
+        defer { AuthManager.shared.clearLocalSession() }
+
+        let isolatedKeychain = EphemeralKeychainStore()
+        let isolatedManager = AuthManager.makeIsolated(
+            keychainStore: isolatedKeychain,
+            userDefaults: isolatedDefaults
+        )
+        let isolatedViewModel = AuthViewModel.makeIsolated(
+            keychainStore: isolatedKeychain,
+            userDefaults: isolatedDefaults,
+            pairedAuthManager: isolatedManager
+        )
+
+        isolatedViewModel.continueAsGuest()
+        isolatedViewModel.logout()
+
+        XCTAssertEqual(AuthManager.shared.currentSession?.id, savedLiveSession.id)
+        XCTAssertTrue(AuthManager.shared.isAuthenticated)
+        XCTAssertEqual(sharedKeychain.readAccessToken(), "live-server-token")
+    }
+
+    func testReleaseCustomBaseURLPolicyRejectsCleartextAndPrivateHosts() {
+        XCTAssertTrue(
+            StoryAPIService.allowsCustomBaseURL(
+                URL(string: "https://fable-api-cbo8.onrender.com/api/v1")!,
+                requirePublicHTTPS: true
+            )
+        )
+        XCTAssertFalse(
+            StoryAPIService.allowsCustomBaseURL(
+                URL(string: "http://fable-api-cbo8.onrender.com/api/v1")!,
+                requirePublicHTTPS: true
+            )
+        )
+        XCTAssertFalse(
+            StoryAPIService.allowsCustomBaseURL(
+                URL(string: "https://127.0.0.1:8001/api/v1")!,
+                requirePublicHTTPS: true
+            )
+        )
+        XCTAssertFalse(
+            StoryAPIService.allowsCustomBaseURL(
+                URL(string: "https://192.168.1.50/api/v1")!,
+                requirePublicHTTPS: true
+            )
+        )
+        XCTAssertFalse(
+            StoryAPIService.allowsCustomBaseURL(
+                URL(string: "https://localhost/api/v1")!,
+                requirePublicHTTPS: true
+            )
+        )
+    }
+
     private func makeUserSession() -> UserSession {
         UserSession(name: "Test Reader", handle: "@reader", email: "reader@example.test")
     }

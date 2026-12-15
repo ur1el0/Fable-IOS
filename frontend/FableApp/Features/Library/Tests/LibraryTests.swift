@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 @MainActor
@@ -284,3 +285,4 @@ public struct LibraryTests {
         return (passed, total, failures)
     }
 }
+#endif
