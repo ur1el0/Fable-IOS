@@ -36,7 +36,7 @@ final class ComicZoomMathTests: XCTestCase {
         XCTAssertEqual(clamped, CGSize(width: 200, height: -400))
 
         XCTAssertEqual(
-            ComicZoomMath.clampPanOffset(CGSize(width: .nan, height: 50), scale: 2.0, viewportSize: viewport),
+            ComicZoomMath.clampPanOffset(CGSize(width: CGFloat.nan, height: 50), scale: 2.0, viewportSize: viewport),
             CGSize(width: 0, height: 50)
         )
     }
