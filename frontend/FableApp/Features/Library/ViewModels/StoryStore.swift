@@ -56,6 +56,34 @@ public final class StoryStore: ObservableObject {
     @Published var isPaginatedMode: Bool = false {
         didSet { UserDefaults.standard.set(isPaginatedMode, forKey: "fable_pref_reader_paginated") }
     }
+    @Published var isMangaToggleEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(isMangaToggleEnabled, forKey: Self.mangaEnabledDefaultsKey)
+            if Self.isMangaBuildPermitted && isMangaToggleEnabled {
+                Task { [weak self] in
+                    await self?.fetchMangaPublicStories(search: nil)
+                }
+            }
+            refreshContinueReadingStory()
+        }
+    }
+    @Published var preferFullQualityManga: Bool = false {
+        didSet {
+            UserDefaults.standard.set(preferFullQualityManga, forKey: Self.mangaFullQualityDefaultsKey)
+        }
+    }
+    private var pendingMangaProgressTask: Task<Void, Never>?
+    private var pendingMangaProgressSnapshot: PendingMangaProgress?
+
+    private struct PendingMangaProgress {
+        let storyId: UUID
+        let page: Int
+        let totalPages: Int
+        let progressPercent: Int
+        let isCompleted: Bool
+        let chapterId: String
+        let chapterNumber: Int
+    }
 
     // Cloud Synchronization Pipeline (Plan 05)
     @Published var isCloudSyncActive: Bool = false
@@ -245,10 +273,37 @@ public final class StoryStore: ObservableObject {
         let manuscript: String
     }
 
-    /// Feature flag controlling manga catalog visibility on iOS.
-    /// Kept false to adhere strictly to Apple App Store copyright guidelines (5.2)
-    /// and focus exclusively on open-source books, fables, and original writing.
-    public static let isMangaEnabled: Bool = false
+    public static let mangaEnabledDefaultsKey = "fable_pref_enable_manga"
+    public static let mangaFullQualityDefaultsKey = "fable_pref_manga_full_quality"
+
+    /// Build-level gate driven by `FABLE_ENABLE_MANGA` in `Info.plist`.
+    /// Defaults to `true` for personal SideStore builds; App Store distribution
+    /// targets can set `FABLE_ENABLE_MANGA = NO` to disable comic catalog features.
+    public static var isMangaBuildPermitted: Bool {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "FABLE_ENABLE_MANGA") else {
+            return true
+        }
+        if let boolVal = raw as? Bool {
+            return boolVal
+        }
+        if let strVal = raw as? String {
+            let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if trimmed.isEmpty || trimmed.hasPrefix("$(") {
+                return true
+            }
+            return trimmed == "yes" || trimmed == "true" || trimmed == "1"
+        }
+        return true
+    }
+
+    /// Effective feature flag combining build-time gate and runtime Settings toggle.
+    public static var isMangaEnabled: Bool {
+        guard isMangaBuildPermitted else { return false }
+        if UserDefaults.standard.object(forKey: mangaEnabledDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: mangaEnabledDefaultsKey)
+    }
 
     // These collections populate from the server; cached stories remain available offline.
     @Published var genres: [GenreCategory] = []
@@ -300,6 +355,12 @@ public final class StoryStore: ObservableObject {
         if UserDefaults.standard.object(forKey: "fable_pref_reader_paginated") != nil {
             self.isPaginatedMode = UserDefaults.standard.bool(forKey: "fable_pref_reader_paginated")
         }
+        if UserDefaults.standard.object(forKey: Self.mangaEnabledDefaultsKey) != nil {
+            self.isMangaToggleEnabled = UserDefaults.standard.bool(forKey: Self.mangaEnabledDefaultsKey)
+        } else {
+            self.isMangaToggleEnabled = true
+        }
+        self.preferFullQualityManga = UserDefaults.standard.bool(forKey: Self.mangaFullQualityDefaultsKey)
     }
 
 
@@ -1390,15 +1451,38 @@ public final class StoryStore: ObservableObject {
     }
 
     public func storyMatchesCategory(_ story: Story, category: String) -> Bool {
-        if !Self.isMangaEnabled && (story.contentFormat == .manga || story.genre == .manga || story.sourceProvider == .mangadex || story.genre.rawValue.caseInsensitiveCompare("manga") == .orderedSame) {
+        if !Self.isMangaEnabled && story.isGraphicContent {
             return false
         }
-        if category == "All" { return true }
-        if category == "Manga" {
+        switch category {
+        case "All":
+            return true
+        case "Prose":
+            return !story.isGraphicContent
+        case "Manga":
             guard Self.isMangaEnabled else { return false }
-            return story.contentFormat == .manga || story.genre == .manga || story.sourceProvider == .mangadex
+            return story.isGraphicContent && !story.isManhwaOrWebtoon
+        case "Manhwa / Webtoon", "Manhwa", "Webtoon":
+            guard Self.isMangaEnabled else { return false }
+            return story.isGraphicContent && story.isManhwaOrWebtoon
+        default:
+            return story.genre.rawValue.localizedCaseInsensitiveCompare(category) == .orderedSame
         }
-        return story.genre.rawValue.localizedCaseInsensitiveCompare(category) == .orderedSame
+    }
+
+    public func importLocalCBZ(from url: URL) async throws -> Story {
+        let imported = try await Task.detached(priority: .userInitiated) {
+            try LocalCBZImporter.importCBZ(from: url)
+        }.value
+
+        if let existingIndex = stories.firstIndex(where: { $0.id == imported.id }) {
+            stories[existingIndex] = imported
+        } else {
+            stories.insert(imported, at: 0)
+        }
+        PersistenceService.shared.saveStory(imported)
+        refreshContinueReadingStory()
+        return imported
     }
 
     private var shelfStateStorageKey: String {
@@ -1454,9 +1538,7 @@ public final class StoryStore: ObservableObject {
             guard !PersistenceService.legacyDemoStoryIds.contains(story.id),
                   story.progressPercent > 0,
                   !story.isCompleted,
-                  story.contentFormat != .manga,
-                  story.genre != .manga,
-                  story.sourceProvider != .mangadex else {
+                  Self.isMangaEnabled || !story.isGraphicContent else {
                 return false
             }
             return shelfStates[story.id.uuidString]?.isCompleted != true
@@ -1811,33 +1893,61 @@ public final class StoryStore: ObservableObject {
                 stories[idx].isCompleted = true
                 if autoArchiveCompletedStories {
                     stories[idx].isBookmarked = false
-                    PersistenceService.shared.setBookmark(storyId: storyId, isBookmarked: false)
                 }
             }
 
-            PersistenceService.shared.updateProgress(
+            pendingMangaProgressSnapshot = PendingMangaProgress(
                 storyId: storyId,
+                page: page,
+                totalPages: totalPages,
                 progressPercent: pct,
                 isCompleted: pct >= 100,
-                page: page,
-                totalPages: totalPages
-            )
-            PersistenceService.shared.updateReadingProgress(
-                storyId: storyId,
                 chapterId: chapterId,
                 chapterNumber: chapterNumber
             )
-            reloadReadingStats()
-            persistShelfState(for: stories[idx])
 
-            let currentBookmarked = stories[idx].isBookmarked
+            // Debounce SwiftData + cloud shelf writes by 600ms so rapid scrolling stays smooth.
+            pendingMangaProgressTask?.cancel()
+            pendingMangaProgressTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled else { return }
+                self?.flushPendingMangaProgress()
+            }
+        }
+    }
+
+    public func flushPendingMangaProgress() {
+        pendingMangaProgressTask?.cancel()
+        pendingMangaProgressTask = nil
+        guard let snapshot = pendingMangaProgressSnapshot else { return }
+        pendingMangaProgressSnapshot = nil
+
+        if snapshot.isCompleted && autoArchiveCompletedStories {
+            PersistenceService.shared.setBookmark(storyId: snapshot.storyId, isBookmarked: false)
+        }
+        PersistenceService.shared.updateProgress(
+            storyId: snapshot.storyId,
+            progressPercent: snapshot.progressPercent,
+            isCompleted: snapshot.isCompleted,
+            page: snapshot.page,
+            totalPages: snapshot.totalPages
+        )
+        PersistenceService.shared.updateReadingProgress(
+            storyId: snapshot.storyId,
+            chapterId: snapshot.chapterId,
+            chapterNumber: snapshot.chapterNumber
+        )
+        reloadReadingStats()
+        if let story = stories.first(where: { $0.id == snapshot.storyId }) {
+            persistShelfState(for: story)
+            let currentBookmarked = story.isBookmarked
             Task { [weak self] in
                 guard let self = self else { return }
                 let item = ShelfSyncItem(
-                    storyId: storyId,
-                    readingProgress: Double(pct) / 100.0,
+                    storyId: snapshot.storyId,
+                    readingProgress: Double(snapshot.progressPercent) / 100.0,
                     isBookmarked: currentBookmarked,
-                    isCompleted: pct >= 100,
+                    isCompleted: snapshot.isCompleted,
                     updatedAtUtc: Date()
                 )
                 _ = await self.syncShelfToAccount([item])

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct LibraryView: View {
     @EnvironmentObject var store: StoryStore
@@ -7,43 +8,60 @@ public struct LibraryView: View {
     @State private var selectedFilter: String = "All"
     @State private var selectedStoryToRead: Story?
     @State private var isShowingProfileSheet: Bool = false
+    @State private var isShowingCBZImporter: Bool = false
+    @State private var cbzImportAlertMessage: String?
     
-    var filterCategories: [String] {
-        let base = ["All"] + store.genres.map(\.name)
-        if !StoryStore.isMangaEnabled {
-            return base.filter { $0.caseInsensitiveCompare("manga") != .orderedSame }
+    private var mangaActive: Bool {
+        StoryStore.isMangaBuildPermitted && store.isMangaToggleEnabled
+    }
+
+    private var cbzContentTypes: [UTType] {
+        var types: [UTType] = [.zip]
+        if let cbzType = UTType(filenameExtension: "cbz") {
+            types.insert(cbzType, at: 0)
         }
-        return base
+        return types
+    }
+
+    var filterCategories: [String] {
+        var base: [String] = ["All", "Prose"]
+        if mangaActive {
+            base.append("Manga")
+            base.append("Manhwa / Webtoon")
+        }
+        let extraGenres = store.genres.map(\.name).filter { name in
+            let lower = name.lowercased()
+            if lower == "all" || lower == "prose" || lower == "manga" || lower == "manhwa" || lower == "webtoon" {
+                return false
+            }
+            return true
+        }
+        return base + extraGenres
     }
     
     var filteredRecentStories: [Story] {
         let validStories = store.stories.filter { story in
             if PersistenceService.legacyDemoStoryIds.contains(story.id) { return false }
-            if !StoryStore.isMangaEnabled {
-                if story.contentFormat == .manga
-                    || story.genre == .manga
-                    || story.sourceProvider == .mangadex
-                    || story.genre.rawValue.caseInsensitiveCompare("manga") == .orderedSame {
-                    return false
-                }
+            if !mangaActive && story.isGraphicContent {
+                return false
             }
             return true
         }
 
-        if selectedFilter == "Manga" && StoryStore.isMangaEnabled {
-            let mangaStories = validStories.filter { $0.contentFormat == .manga || $0.genre == .manga }
+        if (selectedFilter == "Manga" || selectedFilter == "Manhwa / Webtoon") && mangaActive {
+            let comicStories = validStories.filter { store.storyMatchesCategory($0, category: selectedFilter) }
             var seen = Set<String>()
-            var uniqueManga: [Story] = []
-            for item in mangaStories {
+            var uniqueComics: [Story] = []
+            for item in comicStories {
                 let key = item.providerId ?? item.id.uuidString
                 if !seen.contains(key) {
                     seen.insert(key)
-                    uniqueManga.append(item)
+                    uniqueComics.append(item)
                 }
             }
-            return uniqueManga.sorted { first, second in
-                let firstDirect = first.badgeText == "DIRECT PANELS" ? 1 : 0
-                let secondDirect = second.badgeText == "DIRECT PANELS" ? 1 : 0
+            return uniqueComics.sorted { first, second in
+                let firstDirect = (first.badgeText == "DIRECT PANELS" || first.badgeText == "LOCAL CBZ") ? 1 : 0
+                let secondDirect = (second.badgeText == "DIRECT PANELS" || second.badgeText == "LOCAL CBZ") ? 1 : 0
                 if firstDirect != secondDirect {
                     return firstDirect > secondDirect
                 }
@@ -120,6 +138,27 @@ public struct LibraryView: View {
                             }
                             
                             Spacer()
+
+                            if mangaActive {
+                                Button(action: {
+                                    FableHaptics.light()
+                                    isShowingCBZImporter = true
+                                }) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "doc.badge.plus")
+                                            .fableFont(size: 12, weight: .semibold)
+                                        Text("Import .cbz")
+                                            .fableFont(size: 11, weight: .bold)
+                                    }
+                                    .foregroundColor(FableTheme.brandPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(FableTheme.brandPrimary.opacity(0.12))
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Import local CBZ comic archive")
+                            }
                             
                             Button(action: {
                                 isShowingProfileSheet = true
@@ -575,6 +614,35 @@ public struct LibraryView: View {
                 ProfileView()
                     .environmentObject(store)
             }
+            .fileImporter(
+                isPresented: $isShowingCBZImporter,
+                allowedContentTypes: cbzContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let fileURL = urls.first else { return }
+                    Task {
+                        do {
+                            let imported = try await store.importLocalCBZ(from: fileURL)
+                            cbzImportAlertMessage = "Imported \"\(imported.title)\" for offline reading."
+                            selectedStoryToRead = imported
+                        } catch {
+                            cbzImportAlertMessage = error.localizedDescription
+                        }
+                    }
+                case .failure(let error):
+                    cbzImportAlertMessage = error.localizedDescription
+                }
+            }
+            .alert("Comic Archive Import", isPresented: Binding(
+                get: { cbzImportAlertMessage != nil },
+                set: { if !$0 { cbzImportAlertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { cbzImportAlertMessage = nil }
+            } message: {
+                Text(cbzImportAlertMessage ?? "")
+            }
             .onChange(of: store.selectedCategory) { _, newValue in
                 withAnimation(.easeInOut(duration: 0.25)) {
                     selectedFilter = newValue
@@ -589,7 +657,7 @@ public struct LibraryView: View {
                     selectedFilter = filter
                 }
 #endif
-                if StoryStore.isMangaEnabled {
+                if mangaActive {
                     Task {
                         await store.fetchMangaPublicStories()
                     }
@@ -709,9 +777,9 @@ public struct LibraryView: View {
                     .clipShape(Capsule())
                 } else {
                     HStack(spacing: 4) {
-                        Image(systemName: "photo.on.rectangle.angled")
+                        Image(systemName: story.isManhwaOrWebtoon ? "arrow.up.and.down.square" : "photo.on.rectangle.angled")
                             .fableFont(size: 8)
-                        Text("MANGA")
+                        Text(story.comicFormatBadge)
                             .fableFont(size: 9, weight: .heavy)
                             .tracking(0.5)
                     }

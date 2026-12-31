@@ -4,28 +4,35 @@ public struct ShelfView: View {
     @EnvironmentObject var store: StoryStore
     
     @State private var selectedTab: String = "Saved"
+    @State private var selectedFormatFilter: String = "All"
     @State private var selectedStoryToRead: Story?
     @State private var selectedQuoteTarget: Annotation?
     @State private var isShowingSettingsSheet: Bool = false
     @State private var isShowingProfileSheet: Bool = false
     
     let tabs = ["Saved", "Finished", "My Drafts"]
+
+    private var mangaActive: Bool {
+        StoryStore.isMangaBuildPermitted && store.isMangaToggleEnabled
+    }
+
+    private var formatFilters: [String] {
+        mangaActive ? ["All", "Prose", "Manga", "Manhwa / Webtoon"] : ["All", "Prose"]
+    }
     
     var displayedStories: [Story] {
         let basePool = store.stories.filter { !PersistenceService.legacyDemoStoryIds.contains($0.id) }
-        let activePool = StoryStore.isMangaEnabled ? basePool : basePool.filter {
-            $0.contentFormat != .manga
-                && $0.genre != .manga
-                && $0.sourceProvider != .mangadex
-                && $0.genre.rawValue.caseInsensitiveCompare("manga") != .orderedSame
+        let activePool = mangaActive ? basePool : basePool.filter { !$0.isGraphicContent }
+        let formatPool = activePool.filter {
+            selectedFormatFilter == "All" || store.storyMatchesCategory($0, category: selectedFormatFilter)
         }
         switch selectedTab {
         case "Finished":
-            return activePool.filter { $0.isCompleted || $0.progressPercent >= 100 }
+            return formatPool.filter { $0.isCompleted || $0.progressPercent >= 100 }
         case "My Drafts":
             return store.profileStories
         default: // "Saved"
-            return activePool.filter { $0.isBookmarked || ($0.progressPercent > 0 && !$0.isCompleted) }
+            return formatPool.filter { $0.isBookmarked || ($0.progressPercent > 0 && !$0.isCompleted) }
         }
     }
     
@@ -130,6 +137,31 @@ public struct ShelfView: View {
                         .background(FableTheme.surfaceVariant)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .padding(.horizontal, 20)
+
+                        if selectedTab != "My Drafts" && formatFilters.count > 1 {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(formatFilters, id: \.self) { fmt in
+                                        Button(action: {
+                                            FableHaptics.selection()
+                                            withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
+                                                selectedFormatFilter = fmt
+                                            }
+                                        }) {
+                                            Text(fmt)
+                                                .fableFont(size: 12, weight: selectedFormatFilter == fmt ? .semibold : .medium)
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 6)
+                                                .background(selectedFormatFilter == fmt ? FableTheme.brandPrimary : FableTheme.surfaceVariant)
+                                                .foregroundColor(selectedFormatFilter == fmt ? .white : FableTheme.textPrimary)
+                                                .clipShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+                            }
+                        }
                         
                         // Apple Fitness-Inspired Reading Stats Card
                         VStack(alignment: .leading, spacing: 16) {

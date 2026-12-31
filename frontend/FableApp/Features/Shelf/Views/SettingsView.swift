@@ -232,6 +232,68 @@ public struct SettingsView: View {
                                     }
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 12)
+
+                                    if StoryStore.isMangaBuildPermitted {
+                                        Divider().padding(.leading, 62)
+
+                                        // Manga / Manhwa / Webtoon Toggle (Runtime override)
+                                        HStack(spacing: 14) {
+                                            Image(systemName: "photo.on.rectangle.angled")
+                                                .fableFont(size: 16)
+                                                .foregroundColor(FableTheme.brandPrimary)
+                                                .frame(width: 32, height: 32)
+                                                .background(FableTheme.brandPrimary.opacity(0.12))
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text("Manga, Manhwa & Webtoons")
+                                                    .fableFont(size: 15, weight: .medium)
+                                                    .foregroundColor(FableTheme.textPrimary)
+                                                Text("Show comic discovery, badges, and .cbz import")
+                                                    .fableFont(size: 11)
+                                                    .foregroundColor(FableTheme.textMuted)
+                                            }
+
+                                            Spacer()
+
+                                            Toggle("", isOn: $store.isMangaToggleEnabled)
+                                                .tint(FableTheme.brandPrimary)
+                                                .labelsHidden()
+                                        }
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 12)
+
+                                        if store.isMangaToggleEnabled {
+                                            Divider().padding(.leading, 62)
+
+                                            // Data Saver vs Full Quality Panels Toggle
+                                            HStack(spacing: 14) {
+                                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                                    .fableFont(size: 16)
+                                                    .foregroundColor(FableTheme.textPrimary)
+                                                    .frame(width: 32, height: 32)
+                                                    .background(FableTheme.surface)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text("Full-Quality Comic Panels")
+                                                        .fableFont(size: 15, weight: .medium)
+                                                        .foregroundColor(FableTheme.textPrimary)
+                                                    Text("Off uses Data Saver for faster loading")
+                                                        .fableFont(size: 11)
+                                                        .foregroundColor(FableTheme.textMuted)
+                                                }
+
+                                                Spacer()
+
+                                                Toggle("", isOn: $store.preferFullQualityManga)
+                                                    .tint(FableTheme.brandPrimary)
+                                                    .labelsHidden()
+                                            }
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 12)
+                                        }
+                                    }
                                 }
                                 .background(FableTheme.cardBackground)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))

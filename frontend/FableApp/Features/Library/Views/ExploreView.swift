@@ -10,7 +10,18 @@ public struct ExploreView: View {
     @State private var selectedWriter: Writer?
     @FocusState private var isSearchFocused: Bool
     
-    let filters = ["All", "Under 5 mins", "Community Favorites", "Quick Reads"]
+    private var mangaActive: Bool {
+        StoryStore.isMangaBuildPermitted && store.isMangaToggleEnabled
+    }
+
+    var filters: [String] {
+        var base = ["All", "Prose"]
+        if mangaActive {
+            base.append(contentsOf: ["Manga", "Manhwa / Webtoon"])
+        }
+        base.append(contentsOf: ["Under 5 mins", "Community Favorites", "Quick Reads"])
+        return base
+    }
     
     var searchResults: [Story] {
         guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -23,13 +34,8 @@ public struct ExploreView: View {
             $0.genre.rawValue.localizedCaseInsensitiveContains(query) ||
             $0.synopsis.localizedCaseInsensitiveContains(query)
         }
-        if !StoryStore.isMangaEnabled {
-            return matches.filter {
-                $0.contentFormat != .manga
-                    && $0.genre != .manga
-                    && $0.sourceProvider != .mangadex
-                    && $0.genre.rawValue.caseInsensitiveCompare("manga") != .orderedSame
-            }
+        if !mangaActive {
+            return matches.filter { !$0.isGraphicContent }
         }
         return matches
     }
@@ -37,6 +43,8 @@ public struct ExploreView: View {
     var curatedStories: [Story] {
         let base: [Story]
         switch selectedFilter {
+        case "Prose", "Manga", "Manhwa / Webtoon":
+            base = store.stories.filter { store.storyMatchesCategory($0, category: selectedFilter) }
         case "Under 5 mins":
             base = store.stories.filter { $0.readingTimeMinutes > 0 && $0.readingTimeMinutes <= 5 }
         case "Community Favorites":
@@ -46,13 +54,8 @@ public struct ExploreView: View {
         default:
             base = store.stories
         }
-        if !StoryStore.isMangaEnabled {
-            return base.filter {
-                $0.contentFormat != .manga
-                    && $0.genre != .manga
-                    && $0.sourceProvider != .mangadex
-                    && $0.genre.rawValue.caseInsensitiveCompare("manga") != .orderedSame
-            }
+        if !mangaActive {
+            return base.filter { !$0.isGraphicContent }
         }
         return base
     }
@@ -111,7 +114,7 @@ public struct ExploreView: View {
                                 .fableFont(size: 16)
                                 .foregroundColor(isSearchFocused ? FableTheme.brandPrimary : FableTheme.textMuted)
                             
-                            TextField(StoryStore.isMangaEnabled ? "Search stories, manga, or authors..." : "Search books, fables, or authors...", text: $searchText)
+                            TextField(mangaActive ? "Search stories, manga, webtoons, or authors..." : "Search books, fables, or authors...", text: $searchText)
                                 .fableFont(size: 15)
                                 .foregroundColor(FableTheme.textPrimary)
                                 .focused($isSearchFocused)
@@ -181,7 +184,7 @@ public struct ExploreView: View {
                                                             .lineLimit(1)
                                                         
                                                         HStack(spacing: 6) {
-                                                            Text(story.contentFormat == .manga ? "MANGA" : story.sourceProvider.displayName.uppercased())
+                                                            Text(story.contentFormat == .manga ? story.comicFormatBadge : story.sourceProvider.displayName.uppercased())
                                                                 .fableFont(size: 8, weight: .heavy)
                                                                 .padding(.horizontal, 6)
                                                                 .padding(.vertical, 2)
