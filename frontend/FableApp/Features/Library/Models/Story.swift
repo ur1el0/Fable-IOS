@@ -171,6 +171,9 @@ public struct Chapter: Identifiable, Hashable, Codable {
     public var wordCount: Int
     public let createdAtUtc: Date
     public var pageUrls: [String]
+    public var dataSaverUrls: [String]
+    public var fullResUrls: [String]
+    public var externalUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -181,6 +184,9 @@ public struct Chapter: Identifiable, Hashable, Codable {
         case wordCount
         case createdAtUtc
         case pageUrls
+        case dataSaverUrls
+        case fullResUrls
+        case externalUrl
     }
 
     public init(
@@ -191,7 +197,10 @@ public struct Chapter: Identifiable, Hashable, Codable {
         content: String = "",
         wordCount: Int = 0,
         createdAtUtc: Date = Date(),
-        pageUrls: [String] = []
+        pageUrls: [String] = [],
+        dataSaverUrls: [String] = [],
+        fullResUrls: [String] = [],
+        externalUrl: String? = nil
     ) {
         self.id = id
         self.storyId = storyId
@@ -200,21 +209,40 @@ public struct Chapter: Identifiable, Hashable, Codable {
         self.content = content
         self.wordCount = wordCount == 0 ? content.components(separatedBy: .whitespacesAndNewlines).filter({ !$0.isEmpty }).count : wordCount
         self.createdAtUtc = createdAtUtc
-        self.pageUrls = pageUrls
+        let resolvedPages = !pageUrls.isEmpty ? pageUrls : (!dataSaverUrls.isEmpty ? dataSaverUrls : fullResUrls)
+        self.pageUrls = resolvedPages
+        self.dataSaverUrls = dataSaverUrls
+        self.fullResUrls = fullResUrls
+        self.externalUrl = externalUrl
+    }
+
+    public func panelURLs(preferFullQuality: Bool) -> [String] {
+        if preferFullQuality, !fullResUrls.isEmpty {
+            return fullResUrls
+        }
+        if !dataSaverUrls.isEmpty {
+            return dataSaverUrls
+        }
+        return pageUrls
     }
 
     public var externalSourceURL: URL? {
-        let value = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard
-            !value.isEmpty,
-            !value.contains(where: \.isWhitespace),
-            let url = URL(string: value),
-            PublicHTTPSURLPolicy.allows(url),
-            url.absoluteString == value
-        else {
-            return nil
+        let candidates = [externalUrl, content]
+        for raw in candidates {
+            guard let raw else { continue }
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard
+                !value.isEmpty,
+                !value.contains(where: \.isWhitespace),
+                let url = URL(string: value),
+                PublicHTTPSURLPolicy.allows(url),
+                url.absoluteString == value
+            else {
+                continue
+            }
+            return url
         }
-        return url
+        return nil
     }
 
     public var hasReadableText: Bool {
@@ -230,7 +258,13 @@ public struct Chapter: Identifiable, Hashable, Codable {
         self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
         self.wordCount = try container.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
         self.createdAtUtc = try container.decodeIfPresent(Date.self, forKey: .createdAtUtc) ?? Date()
-        self.pageUrls = try container.decodeIfPresent([String].self, forKey: .pageUrls) ?? []
+        let decodedDataSaver = try container.decodeIfPresent([String].self, forKey: .dataSaverUrls) ?? []
+        let decodedFullRes = try container.decodeIfPresent([String].self, forKey: .fullResUrls) ?? []
+        let decodedPages = try container.decodeIfPresent([String].self, forKey: .pageUrls) ?? []
+        self.dataSaverUrls = decodedDataSaver
+        self.fullResUrls = decodedFullRes
+        self.pageUrls = !decodedPages.isEmpty ? decodedPages : (!decodedDataSaver.isEmpty ? decodedDataSaver : decodedFullRes)
+        self.externalUrl = try container.decodeIfPresent(String.self, forKey: .externalUrl)
     }
 }
 
@@ -282,9 +316,45 @@ public struct Story: Identifiable, Hashable, Codable {
     public var contentFormat: ContentFormat
     public var sourceProvider: SourceProvider
     public var providerId: String?
+    public var originalLanguage: String?
     public var ownerUserId: UUID?
     public var lastReadChapterId: String?
     public var lastReadChapterNumber: Int?
+
+    public var isGraphicContent: Bool {
+        contentFormat == .manga
+            || genre == .manga
+            || sourceProvider == .mangadex
+            || genre.rawValue.caseInsensitiveCompare("manga") == .orderedSame
+    }
+
+    public var isManhwaOrWebtoon: Bool {
+        if let lang = originalLanguage?.lowercased(),
+           ["ko", "ko-ro", "zh", "zh-hk", "zh-ro"].contains(lang) {
+            return true
+        }
+        if let badge = badgeText?.uppercased(),
+           badge == "MANHWA" || badge == "WEBTOON" {
+            return true
+        }
+        return false
+    }
+
+    public var comicFormatBadge: String {
+        if providerId?.hasPrefix("cbz:") == true {
+            return "LOCAL CBZ"
+        }
+        if let badge = badgeText?.uppercased() {
+            if badge == "LOCAL CBZ" || badge == "MANHWA" || badge == "WEBTOON" || badge == "OFFICIAL LINK" {
+                return badge
+            }
+        }
+        if let lang = originalLanguage?.lowercased() {
+            if lang == "ko" || lang == "ko-ro" { return "MANHWA" }
+            if lang == "zh" || lang == "zh-hk" || lang == "zh-ro" { return "WEBTOON" }
+        }
+        return "MANGA"
+    }
 
     // Convenience accessors
     public var excerpt: String {
@@ -333,7 +403,7 @@ public struct Story: Identifiable, Hashable, Codable {
         case id, title, author, genre, synopsis, content, readTimeMinutes, isBookmarked, isCompleted, createdAtUtc
         case coverImageName, heroImageName, coverImageUrl, totalPages, currentPage, progressPercent, rating, providerDownloadCount, savesCount, readsCount
         case isTaleOfTheDay, isRecentSubmission, isCuratorSpotlight, badgeText, totalChapters, chapters
-        case contentFormat, sourceProvider, providerId, ownerUserId, lastReadChapterId, lastReadChapterNumber
+        case contentFormat, sourceProvider, providerId, originalLanguage, ownerUserId, lastReadChapterId, lastReadChapterNumber
     }
 
     public init(from decoder: Decoder) throws {
@@ -368,6 +438,7 @@ public struct Story: Identifiable, Hashable, Codable {
         self.contentFormat = try container.decodeIfPresent(ContentFormat.self, forKey: .contentFormat) ?? .prose
         self.sourceProvider = try container.decodeIfPresent(SourceProvider.self, forKey: .sourceProvider) ?? .fableOriginal
         self.providerId = try container.decodeIfPresent(String.self, forKey: .providerId)
+        self.originalLanguage = try container.decodeIfPresent(String.self, forKey: .originalLanguage)
         self.ownerUserId = try container.decodeIfPresent(UUID.self, forKey: .ownerUserId)
         self.lastReadChapterId = try container.decodeIfPresent(String.self, forKey: .lastReadChapterId)
         self.lastReadChapterNumber = try container.decodeIfPresent(Int.self, forKey: .lastReadChapterNumber)
@@ -388,6 +459,7 @@ public struct Story: Identifiable, Hashable, Codable {
         contentFormat: ContentFormat = .prose,
         sourceProvider: SourceProvider = .fableOriginal,
         providerId: String? = nil,
+        originalLanguage: String? = nil,
         ownerUserId: UUID? = nil,
         lastReadChapterId: String? = nil,
         lastReadChapterNumber: Int? = nil
@@ -421,6 +493,7 @@ public struct Story: Identifiable, Hashable, Codable {
         self.contentFormat = contentFormat
         self.sourceProvider = sourceProvider
         self.providerId = providerId
+        self.originalLanguage = originalLanguage
         self.ownerUserId = ownerUserId
         self.lastReadChapterId = lastReadChapterId
         self.lastReadChapterNumber = lastReadChapterNumber
@@ -454,6 +527,7 @@ public struct Story: Identifiable, Hashable, Codable {
         contentFormat: ContentFormat = .prose,
         sourceProvider: SourceProvider = .fableOriginal,
         providerId: String? = nil,
+        originalLanguage: String? = nil,
         ownerUserId: UUID? = nil,
         chapters: [Chapter]? = nil,
         lastReadChapterId: String? = nil,
@@ -488,6 +562,7 @@ public struct Story: Identifiable, Hashable, Codable {
         self.contentFormat = contentFormat
         self.sourceProvider = sourceProvider
         self.providerId = providerId
+        self.originalLanguage = originalLanguage
         self.ownerUserId = ownerUserId
         self.lastReadChapterId = lastReadChapterId
         self.lastReadChapterNumber = lastReadChapterNumber

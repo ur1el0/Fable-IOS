@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import ImageIO
 import UIKit
 
 @MainActor
@@ -32,20 +33,64 @@ public final class DiskImageCache {
         Task { await storage.enforceLimit() }
     }
 
-    public func image(for url: URL) -> UIImage? {
-        if let cachedImage = memoryCache.object(forKey: url as NSURL) {
+    public func image(for url: URL, targetWidthPixels: CGFloat? = nil) -> UIImage? {
+        let cacheKey = memoryCacheKey(for: url, targetWidthPixels: targetWidthPixels)
+        if let cachedImage = memoryCache.object(forKey: cacheKey) {
             return cachedImage
         }
 
+        let fileURL: URL
+        if url.isFileURL {
+            guard LocalCBZGuard.isLocalComicFileURL(url) else {
+                return nil
+            }
+            fileURL = url
+        } else {
+            fileURL = cacheFileURL(for: url)
+        }
+
         guard
-            let data = try? Data(contentsOf: cacheFileURL(for: url), options: .mappedIfSafe),
-            let image = UIImage(data: data)
+            let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+            let image = Self.downsampledImage(from: data, targetWidthPixels: targetWidthPixels)
         else {
             return nil
         }
 
-        cacheInMemory(image, for: url)
+        cacheInMemory(image, forKey: cacheKey)
         return image
+    }
+
+    public static func downsampledImage(from data: Data, targetWidthPixels: CGFloat?) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+
+        let maxAllowedDimension: CGFloat = 4096
+        let screenWidth = UIScreen.main.bounds.width * UIScreen.main.scale
+        let desiredWidth = max(256, min(2400, targetWidthPixels ?? screenWidth))
+
+        var thumbnailMaxPixel = maxAllowedDimension
+        if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+           let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+           width > 0, height > 0 {
+            let scaledHeight = height * (Double(desiredWidth) / width)
+            let desiredLongestEdge = max(Double(desiredWidth), scaledHeight)
+            let originalLongestEdge = max(width, height)
+            // Never upscale beyond native image dimensions, and cap total decoded edge to avoid OOM on tall strips.
+            thumbnailMaxPixel = CGFloat(min(originalLongestEdge, min(Double(maxAllowedDimension), desiredLongestEdge)))
+        }
+
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, Int(thumbnailMaxPixel.rounded(.up)))
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+        return UIImage(data: data)
     }
 
     public func store(_ image: UIImage, for url: URL) async {
@@ -107,14 +152,15 @@ public final class DiskImageCache {
                 guard
                     !task.isCancelled,
                     let data = await task.value,
-                    let image = UIImage(data: data)
+                    let image = Self.downsampledImage(from: data, targetWidthPixels: nil)
                 else {
                     inFlightDownloads[url] = nil
                     continue
                 }
 
-                if memoryCache.object(forKey: url as NSURL) == nil {
-                    cacheInMemory(image, for: url)
+                let cacheKey = memoryCacheKey(for: url, targetWidthPixels: nil)
+                if memoryCache.object(forKey: cacheKey) == nil {
+                    cacheInMemory(image, forKey: cacheKey)
                     await write(data, for: url)
                 }
                 inFlightDownloads[url] = nil
@@ -128,9 +174,21 @@ public final class DiskImageCache {
         return cacheDirectoryURL.appendingPathComponent(filename, isDirectory: false)
     }
 
+    private func memoryCacheKey(for url: URL, targetWidthPixels: CGFloat?) -> NSURL {
+        guard let targetWidthPixels else {
+            return url as NSURL
+        }
+        let bucket = Int((targetWidthPixels / 64).rounded()) * 64
+        return NSURL(string: "\(url.absoluteString)#w=\(bucket)") ?? (url as NSURL)
+    }
+
     private func cacheInMemory(_ image: UIImage, for url: URL) {
+        cacheInMemory(image, forKey: url as NSURL)
+    }
+
+    private func cacheInMemory(_ image: UIImage, forKey key: NSURL) {
         let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-        memoryCache.setObject(image, forKey: url as NSURL, cost: cost)
+        memoryCache.setObject(image, forKey: key, cost: cost)
     }
 
     private func write(_ data: Data, for url: URL) async {

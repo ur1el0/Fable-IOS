@@ -766,6 +766,7 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
 
         return dataArray.compactMap { item -> Story? in
             guard let mangaId = item["id"] as? String,
+                  Self.isValidMangaIdentifier(mangaId),
                   let attrs = item["attributes"] as? [String: Any] else {
                 return nil
             }
@@ -775,6 +776,7 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
 
             let descDict = attrs["description"] as? [String: String] ?? [:]
             let synopsis = descDict["en"] ?? ""
+            let originalLanguage = (attrs["originalLanguage"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
             var coverFileName: String?
             var authorName = "Manga Artist"
@@ -792,11 +794,30 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
                 }
             }
 
-            let coverUrl = coverFileName.map {
-                "https://uploads.mangadex.org/covers/\(mangaId)/\($0).256.jpg"
+            let coverUrl: String? = coverFileName.flatMap { rawName in
+                guard let safeMangaId = Self.percentEncodePathSegment(mangaId),
+                      let safeFileName = Self.percentEncodePathSegment(rawName),
+                      let url = URL(string: "https://uploads.mangadex.org/covers/\(safeMangaId)/\(safeFileName).256.jpg"),
+                      PublicHTTPSURLPolicy.allows(url) else {
+                    return nil
+                }
+                return url.absoluteString
             }
 
-            let deterministicId = UUID(uuidString: mangaId) ?? UUID()
+            let badge: String
+            if let originalLanguage {
+                if originalLanguage == "ko" || originalLanguage == "ko-ro" {
+                    badge = "MANHWA"
+                } else if originalLanguage == "zh" || originalLanguage == "zh-hk" || originalLanguage == "zh-ro" {
+                    badge = "WEBTOON"
+                } else {
+                    badge = "MANGA"
+                }
+            } else {
+                badge = "MANGA"
+            }
+
+            let deterministicId = MangaUUIDv5.storyID(mangaId: mangaId)
             return Story(
                 id: deterministicId,
                 title: String(title.prefix(120)),
@@ -804,20 +825,95 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
                 genre: "Manga",
                 excerpt: synopsis,
                 coverImageUrl: coverUrl,
-                badgeText: "MANGA",
+                badgeText: badge,
                 contentFormat: .manga,
                 sourceProvider: .mangadex,
-                providerId: mangaId
+                providerId: mangaId,
+                originalLanguage: originalLanguage
             )
         }
     }
 
+    static func isValidMangaIdentifier(_ value: String) -> Bool {
+        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count <= 64 else { return false }
+        let scalars = cleaned.unicodeScalars
+        guard let first = scalars.first,
+              (first.value >= 48 && first.value <= 57)
+                || (first.value >= 65 && first.value <= 90)
+                || (first.value >= 97 && first.value <= 122) else {
+            return false
+        }
+        return scalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57)
+                || (v >= 65 && v <= 90)
+                || (v >= 97 && v <= 122)
+                || v == 45 || v == 95
+        }
+    }
+
+    static func percentEncodePathSegment(_ value: String) -> String? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed)
+    }
+
+    static func validatedMangaDexBaseURL(_ rawBase: String?) -> String? {
+        guard let rawBase else { return nil }
+        let trimmed = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              PublicHTTPSURLPolicy.allows(url),
+              url.query == nil,
+              url.fragment == nil else {
+            return nil
+        }
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+    }
+
+    public func refreshMangaChapterPanelURLs(chapterId: String) async -> (dataSaver: [String], fullRes: [String])? {
+        guard Self.isValidMangaIdentifier(chapterId),
+              let safeChapterId = Self.percentEncodePathSegment(chapterId),
+              let atHomeURL = URL(string: "https://api.mangadex.org/at-home/server/\(safeChapterId)"),
+              PublicHTTPSURLPolicy.allows(atHomeURL) else {
+            return nil
+        }
+        var request = URLRequest(url: atHomeURL)
+        request.setValue("Fable/1.0 (iOS client; https://github.com/ur1el0/Fable-IOS)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 10.0
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let base = Self.validatedMangaDexBaseURL(root["baseUrl"] as? String),
+              let chObj = root["chapter"] as? [String: Any],
+              let hash = chObj["hash"] as? String,
+              let safeHash = Self.percentEncodePathSegment(hash) else {
+            return nil
+        }
+        let saverFiles = chObj["dataSaver"] as? [String] ?? []
+        let fullFiles = chObj["data"] as? [String] ?? []
+        let dataSaver = saverFiles.compactMap { file -> String? in
+            guard let safeFile = Self.percentEncodePathSegment(file) else { return nil }
+            return "\(base)/data-saver/\(safeHash)/\(safeFile)"
+        }
+        let fullRes = fullFiles.compactMap { file -> String? in
+            guard let safeFile = Self.percentEncodePathSegment(file) else { return nil }
+            return "\(base)/data/\(safeHash)/\(safeFile)"
+        }
+        return (dataSaver, fullRes)
+    }
+
     private func fetchMangaChapters(mangaId: String, storyId: UUID) async throws -> [Chapter] {
+        guard Self.isValidMangaIdentifier(mangaId),
+              let safeMangaId = Self.percentEncodePathSegment(mangaId) else {
+            throw URLError(.badURL)
+        }
         // 1. Primary path: query Fable backend proxy cache
         let backendUrl = baseURL
             .appendingPathComponent("public")
             .appendingPathComponent("manga")
-            .appendingPathComponent(mangaId)
+            .appendingPathComponent(safeMangaId)
             .appendingPathComponent("chapters")
         let backendReq = Self.providerRequest(for: backendUrl)
         if let (data, response) = try? await session.data(for: backendReq),
@@ -830,7 +926,7 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         }
 
         // 2. Direct upstream fallback if backend proxy is offline or unreachable
-        guard var components = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed") else {
+        guard var components = URLComponents(string: "https://api.mangadex.org/manga/\(safeMangaId)/feed") else {
             throw URLError(.badURL)
         }
         components.queryItems = [
@@ -839,7 +935,7 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
             URLQueryItem(name: "includeExternalUrl", value: "0"),
             URLQueryItem(name: "limit", value: "50")
         ]
-        guard let url = components.url else { throw URLError(.badURL) }
+        guard let url = components.url, PublicHTTPSURLPolicy.allows(url) else { throw URLError(.badURL) }
 
         var request = URLRequest(url: url)
         request.setValue("Fable/1.0 (iOS client; https://github.com/ur1el0/Fable-IOS)", forHTTPHeaderField: "User-Agent")
@@ -855,13 +951,13 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
 
         // Fallback: If no direct chapters exist, allow external publisher links
         if chaptersData.isEmpty,
-           var fallbackComponents = URLComponents(string: "https://api.mangadex.org/manga/\(mangaId)/feed") {
+           var fallbackComponents = URLComponents(string: "https://api.mangadex.org/manga/\(safeMangaId)/feed") {
             fallbackComponents.queryItems = [
                 URLQueryItem(name: "translatedLanguage[]", value: "en"),
                 URLQueryItem(name: "order[chapter]", value: "asc"),
                 URLQueryItem(name: "limit", value: "20")
             ]
-            if let fallbackURL = fallbackComponents.url {
+            if let fallbackURL = fallbackComponents.url, PublicHTTPSURLPolicy.allows(fallbackURL) {
                 var fallbackReq = URLRequest(url: fallbackURL)
                 fallbackReq.setValue("Fable/1.0 (iOS client; https://github.com/ur1el0/Fable-IOS)", forHTTPHeaderField: "User-Agent")
                 fallbackReq.timeoutInterval = 15.0
@@ -899,42 +995,43 @@ public final class StoryAPIService: StoryAPIServiceProtocol {
         for chNum in sortedKeys.prefix(20) {
             guard let ch = candidatesByNumber[chNum],
                   let chId = ch["id"] as? String,
+                  Self.isValidMangaIdentifier(chId),
                   let attrs = ch["attributes"] as? [String: Any] else {
                 continue
             }
             let chTitle = attrs["title"] as? String ?? ""
             let chNumStr = attrs["chapter"] as? String ?? "\(chNum)"
             let displayTitle = chTitle.isEmpty ? "Chapter \(chNumStr)" : "Ch. \(chNumStr) - \(chTitle)"
-            let externalUrl = attrs["externalUrl"] as? String
-
-            var pageUrls: [String] = []
-            // Only request @at-home CDN panels if this is not an external publisher redirect
-            if externalUrl == nil, let atHomeURL = URL(string: "https://api.mangadex.org/at-home/server/\(chId)") {
-                var ahReq = URLRequest(url: atHomeURL)
-                ahReq.setValue("Fable/1.0 (iOS client; https://github.com/ur1el0/Fable-IOS)", forHTTPHeaderField: "User-Agent")
-                ahReq.timeoutInterval = 10.0
-                if let (ahData, ahResp) = try? await session.data(for: ahReq),
-                   let ahHttp = ahResp as? HTTPURLResponse, (200...299).contains(ahHttp.statusCode),
-                   let ahRoot = try? JSONSerialization.jsonObject(with: ahData) as? [String: Any],
-                   let base = ahRoot["baseUrl"] as? String,
-                   let chObj = ahRoot["chapter"] as? [String: Any],
-                   let hash = chObj["hash"] as? String {
-                    let files = (chObj["dataSaver"] as? [String]) ?? (chObj["data"] as? [String]) ?? []
-                    pageUrls = files.map { "\(base)/data-saver/\(hash)/\($0)" }
-                }
+            let rawExternalUrl = (attrs["externalUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeExternalUrl: String? = rawExternalUrl.flatMap { value in
+                guard let url = URL(string: value), PublicHTTPSURLPolicy.allows(url) else { return nil }
+                return url.absoluteString
             }
 
-            let chapterUUID = UUID(uuidString: chId) ?? UUID()
+            var dataSaverUrls: [String] = []
+            var fullResUrls: [String] = []
+            // Only request @at-home CDN panels if this is not an external publisher redirect
+            if safeExternalUrl == nil,
+               let refreshed = await refreshMangaChapterPanelURLs(chapterId: chId) {
+                dataSaverUrls = refreshed.dataSaver
+                fullResUrls = refreshed.fullRes
+            }
+
+            let resolvedPages = !dataSaverUrls.isEmpty ? dataSaverUrls : fullResUrls
+            let chapterUUID = MangaUUIDv5.chapterID(chapterId: chId)
             chapters.append(
                 Chapter(
                     id: chapterUUID,
                     storyId: storyId,
                     chapterNumber: chNum,
                     title: displayTitle,
-                    content: externalUrl ?? "",
+                    content: safeExternalUrl ?? "",
                     wordCount: 0,
                     createdAtUtc: Date(),
-                    pageUrls: pageUrls
+                    pageUrls: resolvedPages,
+                    dataSaverUrls: dataSaverUrls,
+                    fullResUrls: fullResUrls,
+                    externalUrl: safeExternalUrl
                 )
             )
         }
