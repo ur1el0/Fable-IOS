@@ -1,5 +1,6 @@
 import SafariServices
 import SwiftUI
+import UIKit
 
 enum MangaReaderAccessibilityActions {
     static func chromeControls(isVisible: Bool) -> String {
@@ -61,17 +62,23 @@ public struct MangaReaderView: View {
     @State private var chapters: [Chapter] = []
     @State private var currentChapterIndex: Int = 0
     @State private var currentPageIndex: Int = 0
-    @State private var readingMode: MangaReadingMode = .webtoon
+    @State private var readingMode: MangaReadingMode
     @State private var isChromeVisible: Bool = true
     @State private var isLoading: Bool = false
     @State private var chapterLoadError: String?
     @State private var zoomScale: CGFloat = 1.0
+    @State private var lastZoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var lastPanOffset: CGSize = .zero
     @State private var isShowingChapterSheet: Bool = false
     @State private var isShowingPublisherReader: Bool = false
     @State private var isInvertedColor: Bool = false
     @State private var isRestoringWebtoonScroll: Bool = true
     @State private var webtoonScrollTrigger: Int = 0
     @State private var sessionStartTime: Date = Date()
+    @State private var isRefreshingChapterURLs: Bool = false
+    @State private var dismissedGapKeys: Set<String> = []
+    @State private var panelRefreshEpoch: Int = 0
 
     private enum ReaderTapZone {
         case left
@@ -81,6 +88,8 @@ public struct MangaReaderView: View {
 
     public init(story: Story) {
         self.story = story
+        let defaultMode: MangaReadingMode = story.isManhwaOrWebtoon ? .webtoon : .rightToLeft
+        _readingMode = State(initialValue: defaultMode)
     }
 
     private var currentChapter: Chapter? {
@@ -113,7 +122,28 @@ public struct MangaReaderView: View {
     }
 
     private var activePageUrls: [String] {
-        currentChapter?.pageUrls ?? []
+        currentChapter?.panelURLs(preferFullQuality: store.preferFullQualityManga) ?? []
+    }
+
+    private var hasFullQualityOption: Bool {
+        guard let chapter = currentChapter else { return false }
+        return !chapter.fullResUrls.isEmpty && !chapter.dataSaverUrls.isEmpty
+    }
+
+    private var activeChapterGap: MangaChapterGap? {
+        if let gap = MangaChapterGapDetector.gapPreceding(chapterIndex: currentChapterIndex, in: chapters) {
+            return gap
+        }
+        return MangaChapterGapDetector.gapFollowing(chapterIndex: currentChapterIndex, in: chapters)
+    }
+
+    private var activeGapPublisherURL: URL? {
+        if let currentURL = externalChapterURL { return currentURL }
+        if chapters.indices.contains(currentChapterIndex + 1),
+           let nextURL = chapters[currentChapterIndex + 1].externalSourceURL {
+            return nextURL
+        }
+        return nil
     }
 
     private var accessibilityActions: MangaReaderAccessibilityModifier {
@@ -222,10 +252,6 @@ public struct MangaReaderView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Open the official release from \(externalPublisherName)")
                         .accessibilityHint("Opens the publisher page in Fable’s in-app browser.")
-                        .sheet(isPresented: $isShowingPublisherReader) {
-                            InAppPublisherBrowser(url: externalURL)
-                                .ignoresSafeArea()
-                        }
                     }
                     .padding(.vertical, 40)
                 } else {
@@ -258,27 +284,39 @@ public struct MangaReaderView: View {
                     ZStack {
                         Group {
                             if readingMode == .webtoon {
-                                // Vertical Webtoon Continuous Scroll
+                                // Vertical Webtoon Continuous Scroll (zero-gap seamless strips)
                                 ScrollViewReader { scrollProxy in
                                     ScrollView(showsIndicators: false) {
-                                        LazyVStack(spacing: 2) {
+                                        LazyVStack(spacing: 0) {
                                             ForEach(Array(activePageUrls.enumerated()), id: \.offset) { index, urlString in
-                                                MangaPageView(urlString: urlString, pageNumber: index + 1)
-                                                    .id("panel-\(index)")
-                                                    .onAppear {
-                                                        if !isRestoringWebtoonScroll && currentPageIndex != index {
-                                                            currentPageIndex = index
-                                                        }
+                                                MangaPageView(
+                                                    urlString: urlString,
+                                                    pageNumber: index + 1,
+                                                    refreshEpoch: panelRefreshEpoch,
+                                                    targetWidthPixels: max(1, geo.size.width) * UIScreen.main.scale,
+                                                    onRefreshChapterURLs: {
+                                                        await refreshCurrentChapterURLs()
                                                     }
-                                                    .onTapGesture {
-                                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                                            isChromeVisible.toggle()
-                                                        }
+                                                )
+                                                .id("panel-\(index)")
+                                                .onAppear {
+                                                    if !isRestoringWebtoonScroll && currentPageIndex != index {
+                                                        currentPageIndex = index
                                                     }
+                                                }
+                                                .onTapGesture(count: 2) {
+                                                    toggleDoubleTapZoom(viewportSize: geo.size)
+                                                }
+                                                .onTapGesture(count: 1) {
+                                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                                        isChromeVisible.toggle()
+                                                    }
+                                                }
                                             }
                                         }
                                         .padding(.bottom, 80)
                                     }
+                                    .scrollDisabled(zoomScale > 1.05)
                                     .onChange(of: webtoonScrollTrigger) { _, _ in
                                         let targetIndex = min(max(0, currentPageIndex), max(0, activePageUrls.count - 1))
                                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
@@ -295,8 +333,16 @@ public struct MangaReaderView: View {
                                 // Horizontal Page Flip (Paging LTR or RTL)
                                 TabView(selection: $currentPageIndex) {
                                     ForEach(Array(activePageUrls.enumerated()), id: \.offset) { index, urlString in
-                                        MangaPageView(urlString: urlString, pageNumber: index + 1)
-                                            .tag(index)
+                                        MangaPageView(
+                                            urlString: urlString,
+                                            pageNumber: index + 1,
+                                            refreshEpoch: panelRefreshEpoch,
+                                            targetWidthPixels: max(1, geo.size.width) * UIScreen.main.scale,
+                                            onRefreshChapterURLs: {
+                                                await refreshCurrentChapterURLs()
+                                            }
+                                        )
+                                        .tag(index)
                                     }
                                 }
                                 .tabViewStyle(.page(indexDisplayMode: .never))
@@ -305,25 +351,64 @@ public struct MangaReaderView: View {
                         }
                         .applyColorInvert(isInvertedColor)
                         .scaleEffect(zoomScale)
-                        .gesture(
+                        .offset(panOffset)
+                        .simultaneousGesture(
                             MagnificationGesture()
                                 .onChanged { val in
-                                    zoomScale = max(1.0, min(3.0, val))
+                                    let nextScale = ComicZoomMath.clampScale(lastZoomScale * val)
+                                    zoomScale = nextScale
+                                    panOffset = ComicZoomMath.clampPanOffset(
+                                        panOffset,
+                                        scale: nextScale,
+                                        viewportSize: geo.size
+                                    )
                                 }
                                 .onEnded { _ in
-                                    withAnimation(.spring()) {
-                                        zoomScale = 1.0
+                                    lastZoomScale = zoomScale
+                                    if zoomScale <= 1.05 {
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                            resetZoom()
+                                        }
+                                    } else {
+                                        panOffset = ComicZoomMath.clampPanOffset(
+                                            panOffset,
+                                            scale: zoomScale,
+                                            viewportSize: geo.size
+                                        )
+                                        lastPanOffset = panOffset
                                     }
                                 }
                         )
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard zoomScale > 1.05 else { return }
+                                    let candidate = CGSize(
+                                        width: lastPanOffset.width + value.translation.width,
+                                        height: lastPanOffset.height + value.translation.height
+                                    )
+                                    panOffset = ComicZoomMath.clampPanOffset(
+                                        candidate,
+                                        scale: zoomScale,
+                                        viewportSize: geo.size
+                                    )
+                                }
+                                .onEnded { _ in
+                                    guard zoomScale > 1.05 else { return }
+                                    lastPanOffset = panOffset
+                                }
+                        )
 
-                        // Tachiyomi 3-Zone Tap Navigation Overlay (Active in Paged Modes)
-                        if readingMode != .webtoon {
+                        // Tachiyomi 3-Zone Tap Navigation Overlay (Active in Paged Modes when unzoomed)
+                        if readingMode != .webtoon && zoomScale <= 1.05 {
                             HStack(spacing: 0) {
                                 // Left 30% Zone (Prev in LTR; Next in RTL)
                                 Color.clear
                                     .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    .onTapGesture(count: 2) {
+                                        toggleDoubleTapZoom(viewportSize: geo.size)
+                                    }
+                                    .onTapGesture(count: 1) {
                                         handleTapZone(.left)
                                     }
                                     .frame(width: geo.size.width * 0.30)
@@ -331,7 +416,10 @@ public struct MangaReaderView: View {
                                 // Center 40% Zone (Menu Toggle)
                                 Color.clear
                                     .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    .onTapGesture(count: 2) {
+                                        toggleDoubleTapZoom(viewportSize: geo.size)
+                                    }
+                                    .onTapGesture(count: 1) {
                                         handleTapZone(.center)
                                     }
                                     .frame(width: geo.size.width * 0.40)
@@ -339,13 +427,24 @@ public struct MangaReaderView: View {
                                 // Right 30% Zone (Next in LTR; Prev in RTL)
                                 Color.clear
                                     .contentShape(Rectangle())
-                                    .onTapGesture {
+                                    .onTapGesture(count: 2) {
+                                        toggleDoubleTapZoom(viewportSize: geo.size)
+                                    }
+                                    .onTapGesture(count: 1) {
                                         handleTapZone(.right)
                                     }
                                     .frame(width: geo.size.width * 0.30)
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .accessibilityHidden(true)
+                        } else if readingMode != .webtoon && zoomScale > 1.05 {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture(count: 2) {
+                                    toggleDoubleTapZoom(viewportSize: geo.size)
+                                }
+                                .allowsHitTesting(true)
+                                .accessibilityHidden(true)
                         }
                     }
                 }
@@ -404,24 +503,50 @@ public struct MangaReaderView: View {
                         }
                         .accessibilityLabel("Toggle contrast filter")
 
-                        // Mode Selector Menu (Webtoon vs Paging vs RTL)
+                        // Mode & Quality Selector Menu (Webtoon / Paging / RTL + Data Saver)
                         Menu {
-                            ForEach(MangaReadingMode.allCases) { mode in
-                                Button(action: {
-                                    if store.hapticFeedback {
-                                        HapticManager.selection()
-                                    }
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
-                                        readingMode = mode
-                                    }
-                                }) {
-                                    HStack {
-                                        Label(mode.rawValue, systemImage: mode.iconName)
-                                        if readingMode == mode {
-                                            Image(systemName: "checkmark")
+                            Section("Reading Mode") {
+                                ForEach(MangaReadingMode.allCases) { mode in
+                                    Button(action: {
+                                        if store.hapticFeedback {
+                                            HapticManager.selection()
+                                        }
+                                        withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) {
+                                            readingMode = mode
+                                            resetZoom()
+                                        }
+                                    }) {
+                                        HStack {
+                                            Label(mode.rawValue, systemImage: mode.iconName)
+                                            if readingMode == mode {
+                                                Image(systemName: "checkmark")
+                                            }
                                         }
                                     }
                                 }
+                            }
+
+                            Section("Image Quality") {
+                                Button(action: {
+                                    store.preferFullQualityManga = false
+                                    prefetchPanels(around: currentPageIndex)
+                                }) {
+                                    Label(
+                                        store.preferFullQualityManga ? "Data Saver" : "Data Saver (Active)",
+                                        systemImage: store.preferFullQualityManga ? "gauge.with.dots.needle.33percent" : "checkmark"
+                                    )
+                                }
+
+                                Button(action: {
+                                    store.preferFullQualityManga = true
+                                    prefetchPanels(around: currentPageIndex)
+                                }) {
+                                    Label(
+                                        store.preferFullQualityManga ? "Full Quality (Active)" : "Full Quality",
+                                        systemImage: store.preferFullQualityManga ? "checkmark" : "sparkles.tv"
+                                    )
+                                }
+                                .disabled(!hasFullQualityOption && currentChapter?.fullResUrls.isEmpty == true)
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -464,6 +589,66 @@ public struct MangaReaderView: View {
                             endPoint: .bottom
                         )
                     )
+
+                    // Chapter-gap advisory banner when source skips chapter numbers
+                    if let gap = activeChapterGap {
+                        let gapKey = "\(gap.previousChapterNumber)-\(gap.nextChapterNumber)"
+                        if !dismissedGapKeys.contains(gapKey) {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .fableFont(size: 13)
+                                    .foregroundColor(.orange)
+                                    .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Chapter Gap Notice")
+                                        .fableFont(size: 12, weight: .bold)
+                                        .foregroundColor(.white)
+                                    Text(gap.message)
+                                        .fableFont(size: 11)
+                                        .foregroundColor(.white.opacity(0.85))
+                                        .fixedSize(horizontal: false, vertical: true)
+
+                                    if activeGapPublisherURL != nil {
+                                        Button {
+                                            isShowingPublisherReader = true
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "safari")
+                                                    .fableFont(size: 10, weight: .semibold)
+                                                Text("Check official publisher")
+                                                    .fableFont(size: 11, weight: .bold)
+                                            }
+                                            .foregroundColor(FableTheme.brandPrimary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(.top, 2)
+                                    }
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    dismissedGapKeys.insert(gapKey)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .fableFont(size: 11, weight: .bold)
+                                        .foregroundColor(.white.opacity(0.6))
+                                        .padding(6)
+                                }
+                                .accessibilityLabel("Dismiss chapter gap notice")
+                            }
+                            .padding(12)
+                            .background(Color.black.opacity(0.85))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                        }
+                    }
 
                     Spacer()
 
@@ -614,6 +799,7 @@ public struct MangaReaderView: View {
             self.sessionStartTime = Date()
         }
         .onDisappear {
+            store.flushPendingMangaProgress()
             let elapsed = Int(Date().timeIntervalSince(sessionStartTime))
             store.logReadingSession(for: story, seconds: elapsed)
         }
@@ -621,12 +807,24 @@ public struct MangaReaderView: View {
             await loadMangaChapters()
         }
         .onChange(of: currentChapterIndex) { _, newIndex in
-            prefetchPanels(around: newIndex)
+            resetZoom()
+            prefetchPanels(around: currentPageIndex)
             persistReadingProgress(chapterIndex: newIndex, pageIndex: currentPageIndex)
             triggerWebtoonScroll()
         }
         .onChange(of: currentPageIndex) { _, newPage in
+            prefetchPanels(around: newPage)
             persistReadingProgress(chapterIndex: currentChapterIndex, pageIndex: newPage)
+        }
+        .onChange(of: store.preferFullQualityManga) { _, _ in
+            panelRefreshEpoch += 1
+            prefetchPanels(around: currentPageIndex)
+        }
+        .sheet(isPresented: $isShowingPublisherReader) {
+            if let publisherURL = activeGapPublisherURL {
+                InAppPublisherBrowser(url: publisherURL)
+                    .ignoresSafeArea()
+            }
         }
         .onChange(of: readingMode) { _, newMode in
             if newMode == .webtoon {
@@ -740,7 +938,7 @@ public struct MangaReaderView: View {
         if let existing = story.chapters, !existing.isEmpty, hasReadableChapter {
             self.chapters = existing
             restoreSavedChapter()
-            prefetchPanels(around: currentChapterIndex)
+            prefetchPanels(around: currentPageIndex)
             return
         }
         isLoading = true
@@ -769,7 +967,52 @@ public struct MangaReaderView: View {
             self.chapters = [single]
         }
         restoreSavedChapter()
-        prefetchPanels(around: currentChapterIndex)
+        prefetchPanels(around: currentPageIndex)
+    }
+
+    @MainActor
+    private func resetZoom() {
+        zoomScale = ComicZoomMath.minScale
+        lastZoomScale = ComicZoomMath.minScale
+        panOffset = .zero
+        lastPanOffset = .zero
+    }
+
+    @MainActor
+    private func toggleDoubleTapZoom(viewportSize: CGSize) {
+        let targetScale = ComicZoomMath.toggleDoubleTapZoom(currentScale: zoomScale)
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+            zoomScale = targetScale
+            lastZoomScale = targetScale
+            if targetScale <= 1.05 {
+                panOffset = .zero
+                lastPanOffset = .zero
+            } else {
+                panOffset = ComicZoomMath.clampPanOffset(panOffset, scale: targetScale, viewportSize: viewportSize)
+                lastPanOffset = panOffset
+            }
+        }
+    }
+
+    @MainActor
+    private func refreshCurrentChapterURLs() async {
+        guard !isRefreshingChapterURLs, story.sourceProvider == .mangadex else { return }
+        isRefreshingChapterURLs = true
+        defer { isRefreshingChapterURLs = false }
+        let savedChapterId = currentChapter?.id
+        let savedChapterNumber = currentChapter?.chapterNumber
+        guard let refreshed = try? await store.fetchChapters(for: story), !refreshed.isEmpty else {
+            return
+        }
+        let sorted = refreshed.sorted(by: { $0.chapterNumber < $1.chapterNumber })
+        self.chapters = sorted
+        if let savedChapterId, let idx = sorted.firstIndex(where: { $0.id == savedChapterId }) {
+            self.currentChapterIndex = idx
+        } else if let savedChapterNumber, let idx = sorted.firstIndex(where: { $0.chapterNumber == savedChapterNumber }) {
+            self.currentChapterIndex = idx
+        }
+        panelRefreshEpoch += 1
+        prefetchPanels(around: currentPageIndex)
     }
 
     @MainActor
@@ -824,12 +1067,21 @@ public struct MangaReaderView: View {
     }
 
     @MainActor
-    private func prefetchPanels(around chapterIndex: Int) {
-        let chapterIndices = [chapterIndex, chapterIndex + 1].filter {
-            chapters.indices.contains($0)
-        }
-        let urls = chapterIndices.flatMap { index in
-            chapters[index].pageUrls.compactMap { URL(string: $0) }
+    private func prefetchPanels(around pageIndex: Int) {
+        let pageList = activePageUrls
+        let range = ComicZoomMath.windowedPrefetchRange(
+            currentIndex: pageIndex,
+            totalCount: pageList.count,
+            behind: 2,
+            ahead: 4
+        )
+        let urls = range.compactMap { index -> URL? in
+            guard pageList.indices.contains(index),
+                  let url = URL(string: pageList[index]),
+                  url.scheme?.lowercased() == "https" else {
+                return nil
+            }
+            return url
         }
 
         guard !urls.isEmpty else {
@@ -846,47 +1098,128 @@ public struct MangaReaderView: View {
 private struct MangaPageView: View {
     let urlString: String
     let pageNumber: Int
+    let refreshEpoch: Int
+    let targetWidthPixels: CGFloat
+    let onRefreshChapterURLs: () async -> Void
+
+    private static let maxManualRetries = 3
+    @State private var retryCount: Int = 0
+    @State private var loadFailed: Bool = false
+    @State private var isRetrying: Bool = false
 
     private var imageURL: URL? {
-        guard
-            let url = URL(string: urlString),
-            let scheme = url.scheme?.lowercased(),
-            scheme == "http" || scheme == "https"
-        else {
+        guard let url = URL(string: urlString) else {
             return nil
         }
+        if LocalCBZGuard.isLocalComicFileURL(url) {
+            return url
+        }
+        if PublicHTTPSURLPolicy.allows(url) {
+            return url
+        }
+        return nil
+    }
 
-        return url
+    private var reloadIdentity: String {
+        "\(urlString)#e=\(refreshEpoch)#r=\(retryCount)"
     }
 
     var body: some View {
         ZStack {
             Color.black
 
-            if let imageURL {
-                FableRemoteImageView(url: imageURL, contentMode: .fit) {
-                    placeholder
+            if let imageURL, !loadFailed {
+                FableRemoteImageView(
+                    url: imageURL,
+                    contentMode: .fit,
+                    targetWidthPixels: targetWidthPixels,
+                    onLoadResult: { succeeded in
+                        isRetrying = false
+                        loadFailed = !succeeded
+                    }
+                ) {
+                    loadingPlaceholder
                 }
+                .id(reloadIdentity)
                 .frame(maxWidth: .infinity)
                 .clipped()
             } else {
-                placeholder
+                unavailablePlaceholder
             }
         }
         .clipped()
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: loadFailed ? .contain : .ignore)
         .accessibilityLabel(MangaReaderAccessibilityActions.pageLabel(pageNumber))
         .accessibilityAddTraits(.isImage)
     }
 
-    private var placeholder: some View {
+    private var loadingPlaceholder: some View {
         VStack(spacing: 8) {
-            Image(systemName: "photo")
+            ProgressView()
+                .tint(FableTheme.brandPrimary)
+            Text("Loading panel \(pageNumber)...")
+                .fableFont(size: 11)
+                .foregroundColor(.gray)
+        }
+        .frame(maxWidth: .infinity, minHeight: 360)
+    }
+
+    private var unavailablePlaceholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "photo.badge.exclamationmark")
                 .fableFont(size: 28)
                 .foregroundColor(.gray)
             Text("Panel \(pageNumber) unavailable")
-                .fableFont(size: 12)
-                .foregroundColor(.gray)
+                .fableFont(size: 12, weight: .semibold)
+                .foregroundColor(.white.opacity(0.8))
+
+            if retryCount < Self.maxManualRetries {
+                Button {
+                    guard !isRetrying else { return }
+                    isRetrying = true
+                    loadFailed = false
+                    retryCount += 1
+                    if retryCount >= 2 {
+                        Task {
+                            await onRefreshChapterURLs()
+                            isRetrying = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .fableFont(size: 11, weight: .bold)
+                        Text(retryCount == 0 ? "Retry" : "Retry (\(retryCount)/\(Self.maxManualRetries))")
+                            .fableFont(size: 12, weight: .bold)
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(FableTheme.brandPrimary)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Retry loading panel \(pageNumber)")
+            } else {
+                Button {
+                    Task {
+                        isRetrying = true
+                        await onRefreshChapterURLs()
+                        retryCount = 0
+                        loadFailed = false
+                        isRetrying = false
+                    }
+                } label: {
+                    Text("Refresh chapter link")
+                        .fableFont(size: 12, weight: .bold)
+                        .foregroundColor(FableTheme.brandPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(FableTheme.brandPrimary.opacity(0.18))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 360)
     }

@@ -190,7 +190,7 @@ private struct AuthorStoryRowView: View {
     let onSelect: () -> Void
 
     private var formatText: String {
-        story.contentFormat == .manga || story.sourceProvider == .mangadex ? "MANGA" : story.sourceProvider.displayName.uppercased()
+        story.contentFormat == .manga || story.sourceProvider == .mangadex ? story.comicFormatBadge : story.sourceProvider.displayName.uppercased()
     }
 
     private var placeholderIcon: String {

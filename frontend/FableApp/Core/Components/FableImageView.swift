@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 public struct FableImageView: View {
@@ -23,9 +24,13 @@ public struct FableImageView: View {
         GeometryReader { geo in
             if let name,
                let url = URL(string: name),
-               url.scheme?.lowercased() == "https",
-               url.host != nil {
-                FableRemoteImageView(url: url, contentMode: contentMode) {
+               (url.scheme?.lowercased() == "https" && url.host != nil)
+                || LocalCBZGuard.isLocalComicFileURL(url) {
+                FableRemoteImageView(
+                    url: url,
+                    contentMode: contentMode,
+                    targetWidthPixels: max(1, geo.size.width) * UIScreen.main.scale
+                ) {
                     proceduralPlaceholder
                 }
                 .frame(width: max(1, geo.size.width), height: max(1, geo.size.height))
@@ -132,6 +137,8 @@ public struct FableImageView: View {
 public struct FableRemoteImageView<Placeholder: View>: View {
     public let url: URL
     public let contentMode: ContentMode
+    public let targetWidthPixels: CGFloat?
+    public let onLoadResult: ((Bool) -> Void)?
 
     private let placeholder: Placeholder
     @State private var cachedImage: UIImage?
@@ -140,10 +147,14 @@ public struct FableRemoteImageView<Placeholder: View>: View {
     public init(
         url: URL,
         contentMode: ContentMode = .fill,
+        targetWidthPixels: CGFloat? = nil,
+        onLoadResult: ((Bool) -> Void)? = nil,
         @ViewBuilder placeholder: () -> Placeholder
     ) {
         self.url = url
         self.contentMode = contentMode
+        self.targetWidthPixels = targetWidthPixels
+        self.onLoadResult = onLoadResult
         self.placeholder = placeholder()
     }
 
@@ -166,9 +177,15 @@ public struct FableRemoteImageView<Placeholder: View>: View {
             cachedImage = nil
             cachedImageURL = nil
 
-            if let cachedImage = DiskImageCache.shared.image(for: url) {
+            if let cachedImage = DiskImageCache.shared.image(for: url, targetWidthPixels: targetWidthPixels) {
                 self.cachedImage = cachedImage
                 cachedImageURL = url
+                onLoadResult?(true)
+                return
+            }
+
+            if url.isFileURL {
+                onLoadResult?(false)
                 return
             }
 
@@ -177,11 +194,14 @@ public struct FableRemoteImageView<Placeholder: View>: View {
                 return
             }
 
-            if let cached = DiskImageCache.shared.image(for: url) {
+            if let cached = DiskImageCache.shared.image(for: url, targetWidthPixels: targetWidthPixels) {
                 withAnimation(.easeIn(duration: 0.2)) {
                     self.cachedImage = cached
                     cachedImageURL = url
                 }
+                onLoadResult?(true)
+            } else {
+                onLoadResult?(false)
             }
         }
         .clipped()

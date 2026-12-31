@@ -1,7 +1,10 @@
 import asyncio
+import ipaddress
 import json
+import re
 import time
 import urllib.parse
+import weakref
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -25,7 +28,77 @@ CACHE_MAX_ENTRIES = 128
 CACHE_MAX_BYTES = 16 * 1024 * 1024
 MANGA_MAX_PROVIDER_RESPONSE_BYTES = 2 * 1024 * 1024
 MANGA_MAX_CONCURRENT_UPSTREAM_REQUESTS = 5
-_UPSTREAM_SEMAPHORE = asyncio.Semaphore(MANGA_MAX_CONCURRENT_UPSTREAM_REQUESTS)
+_MANGA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_LOOP_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _get_upstream_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(MANGA_MAX_CONCURRENT_UPSTREAM_REQUESTS)
+        _LOOP_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _validate_manga_id(manga_id: str) -> str:
+    cleaned = (manga_id or "").strip()
+    if not _MANGA_ID_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid manga identifier")
+    return cleaned
+
+
+def _validate_mangadex_base_url(raw_url: Any) -> Optional[str]:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    cleaned = raw_url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        parsed.scheme != "https"
+        or not host
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal", ".arpa"))
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return None
+    except ValueError:
+        pass
+    return cleaned.rstrip("/")
+
+
+def _validate_external_https_url(raw_url: Any) -> Optional[str]:
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        parsed.scheme != "https"
+        or not host
+        or "." not in host
+        or host == "localhost"
+        or host.endswith((".localhost", ".local", ".internal", ".arpa"))
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+    ):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    return cleaned
 
 
 def _get_from_cache(key: str):
@@ -122,7 +195,7 @@ async def _fetch_json_with_fallback(url: str, params: Optional[list] = None) -> 
     Attempts to fetch upstream JSON via HTTPX. If Python's TLS stack lacks modern
     handshake ciphers (e.g. LibreSSL on macOS), gracefully falls back to system curl.
     """
-    async with _UPSTREAM_SEMAPHORE:
+    async with _get_upstream_semaphore():
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 async with client.stream("GET", url, params=params, headers=PROVIDER_HEADERS) as response:
@@ -142,9 +215,9 @@ async def _fetch_json_with_fallback(url: str, params: Optional[list] = None) -> 
                 query_str = urllib.parse.urlencode(params)
                 full_url = f"{url}?{query_str}"
             proc = await asyncio.create_subprocess_exec(
-                "curl", "-s", "--max-time", "15",
+                "curl", "-s", "--max-time", "15", "--proto", "=https",
                 "-H", f"User-Agent: {PROVIDER_HEADERS['User-Agent']}",
-                full_url,
+                "--", full_url,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -189,8 +262,18 @@ def _story_from_mangadex_item(item: dict) -> Optional[StoryDTO]:
             if rel_attrs["name"].strip():
                 author_name = rel_attrs["name"].strip()
 
+    raw_lang = attrs.get("originalLanguage")
+    original_language = raw_lang.strip().lower()[:12] if isinstance(raw_lang, str) and raw_lang.strip() else None
+
+    if original_language in {"ko", "ko-ro"}:
+        badge_text = "MANHWA"
+    elif original_language in {"zh", "zh-hk", "zh-ro"}:
+        badge_text = "WEBTOON"
+    else:
+        badge_text = "MANGA"
+
     cover_url = (
-        f"https://uploads.mangadex.org/covers/{manga_id}/{cover_file_name}.256.jpg"
+        f"https://uploads.mangadex.org/covers/{urllib.parse.quote(str(manga_id), safe='')}/{urllib.parse.quote(str(cover_file_name), safe='')}.256.jpg"
         if cover_file_name
         else None
     )
@@ -210,11 +293,12 @@ def _story_from_mangadex_item(item: dict) -> Optional[StoryDTO]:
         created_at_utc=now,
         updated_at_utc=now,
         cover_image_url=cover_url,
-        badge_text="MANGA",
+        badge_text=badge_text,
         total_chapters=1,
         content_format="MANGA",
         source_provider="MANGADEX",
         provider_id=manga_id,
+        original_language=original_language,
         is_curator_spotlight=False,
         is_recent_submission=True,
     )
@@ -250,7 +334,8 @@ async def _probe_direct_chapters(manga_id: str) -> bool:
         pass
 
     # 2. Check upstream English direct chapters
-    url = f"https://api.mangadex.org/manga/{manga_id}/feed"
+    safe_manga_id = urllib.parse.quote(_validate_manga_id(manga_id), safe="")
+    url = f"https://api.mangadex.org/manga/{safe_manga_id}/feed"
     params = [
         ("translatedLanguage[]", "en"),
         ("includeExternalUrl", "0"),
@@ -328,12 +413,14 @@ async def search_manga(
 
 
 async def get_manga_by_id(manga_id: str) -> StoryDTO:
+    manga_id = _validate_manga_id(manga_id)
     cache_key = f"manga_detail:{manga_id}"
     cached = _get_from_cache(cache_key)
     if cached is not None:
         return cached
 
-    url = f"https://api.mangadex.org/manga/{manga_id}"
+    safe_manga_id = urllib.parse.quote(manga_id, safe="")
+    url = f"https://api.mangadex.org/manga/{safe_manga_id}"
     params = [
         ("includes[]", "cover_art"),
         ("includes[]", "author"),
@@ -353,6 +440,7 @@ async def get_manga_by_id(manga_id: str) -> StoryDTO:
 
 
 async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]:
+    manga_id = _validate_manga_id(manga_id)
     cache_key = f"manga_chapters:{manga_id}:{limit}"
     cached = _get_from_cache(cache_key)
     if cached is not None:
@@ -392,6 +480,9 @@ async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]
                             word_count=r["word_count"] or 0,
                             created_at_utc=datetime.fromisoformat(r["created_at_utc"]),
                             page_urls=p_urls,
+                            data_saver_urls=p_urls,
+                            full_res_urls=[],
+                            external_url=_validate_external_https_url(r["content"]),
                         )
                     )
                 if any(ch.page_urls for ch in stored_chapters):
@@ -402,7 +493,8 @@ async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]
     except Exception:
         pass
 
-    url = f"https://api.mangadex.org/manga/{manga_id}/feed"
+    safe_manga_id = urllib.parse.quote(manga_id, safe="")
+    url = f"https://api.mangadex.org/manga/{safe_manga_id}/feed"
     params = [
         ("translatedLanguage[]", "en"),
         ("order[chapter]", "asc"),
@@ -452,24 +544,35 @@ async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]
         display_title = raw_title if raw_title.strip() else f"Chapter {ch_num_str}"
 
         page_urls: list[str] = []
+        data_saver_urls: list[str] = []
+        full_res_urls: list[str] = []
+        external_url = _validate_external_https_url(attrs.get("externalUrl"))
         try:
-            ah_url = f"https://api.mangadex.org/at-home/server/{ch_id}"
+            safe_ch_id = urllib.parse.quote(_validate_manga_id(str(ch_id)), safe="")
+            ah_url = f"https://api.mangadex.org/at-home/server/{safe_ch_id}"
             ah_data = await _fetch_json_with_fallback(ah_url)
-            base_url = ah_data.get("baseUrl")
+            base_url = _validate_mangadex_base_url(ah_data.get("baseUrl"))
             chapter_obj = ah_data.get("chapter", {})
             hash_val = chapter_obj.get("hash")
-            files = (
-                chapter_obj.get("dataSaver")
-                or chapter_obj.get("data")
-                or []
-            )
-            if base_url and hash_val and files:
-                page_urls = [
-                    f"{base_url}/data-saver/{hash_val}/{file_name}"
-                    for file_name in files
-                ]
+            saver_files = chapter_obj.get("dataSaver") or []
+            full_files = chapter_obj.get("data") or []
+            if base_url and hash_val:
+                quoted_hash = urllib.parse.quote(str(hash_val), safe="")
+                if saver_files:
+                    data_saver_urls = [
+                        f"{base_url}/data-saver/{quoted_hash}/{urllib.parse.quote(str(file_name), safe='')}"
+                        for file_name in saver_files
+                    ]
+                if full_files:
+                    full_res_urls = [
+                        f"{base_url}/data/{quoted_hash}/{urllib.parse.quote(str(file_name), safe='')}"
+                        for file_name in full_files
+                    ]
+                page_urls = data_saver_urls or full_res_urls
         except Exception:
             page_urls = []
+            data_saver_urls = []
+            full_res_urls = []
 
         if not page_urls:
             continue
@@ -479,10 +582,13 @@ async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]
             story_id=story_uuid,
             chapter_number=ch_num,
             title=display_title,
-            content="",
+            content=external_url or "",
             word_count=0,
             created_at_utc=now,
             page_urls=page_urls,
+            data_saver_urls=data_saver_urls,
+            full_res_urls=full_res_urls,
+            external_url=external_url,
         )
         chapters.append(chapter_dto)
 
@@ -491,6 +597,7 @@ async def get_manga_chapters(manga_id: str, limit: int = 20) -> list[ChapterDTO]
 
 
 async def ingest_manga_story(manga_id: str) -> StoryDTO:
+    manga_id = _validate_manga_id(manga_id)
     story = await get_manga_by_id(manga_id)
     chapters = await get_manga_chapters(manga_id, limit=20)
 

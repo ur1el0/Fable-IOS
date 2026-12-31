@@ -14,6 +14,9 @@ class ChapterDTO(BaseModel):
     word_count: int = Field(default=0, serialization_alias="wordCount")
     created_at_utc: datetime = Field(..., serialization_alias="createdAtUtc")
     page_urls: list[str] = Field(default_factory=list, serialization_alias="pageUrls")
+    data_saver_urls: list[str] = Field(default_factory=list, serialization_alias="dataSaverUrls")
+    full_res_urls: list[str] = Field(default_factory=list, serialization_alias="fullResUrls")
+    external_url: Optional[str] = Field(default=None, serialization_alias="externalUrl")
 
     model_config = {
         "populate_by_name": True
@@ -49,6 +52,7 @@ class StoryDTO(BaseModel):
     content_format: str = Field(default="PROSE", serialization_alias="contentFormat")
     source_provider: str = Field(default="FABLE_ORIGINAL", serialization_alias="sourceProvider")
     provider_id: Optional[str] = Field(default=None, serialization_alias="providerId")
+    original_language: Optional[str] = Field(default=None, serialization_alias="originalLanguage")
     provider_download_count: Optional[int] = Field(default=None, serialization_alias="providerDownloadCount")
     owner_user_id: Optional[UUID] = Field(default=None, serialization_alias="ownerUserId")
     chapters: Optional[list[ChapterDTO]] = None

@@ -4,6 +4,8 @@
 <dict>
 	<key>FABLE_API_BASE_URL</key>
 	<string>$(FABLE_API_BASE_URL)</string>
+	<key>FABLE_ENABLE_MANGA</key>
+	<string>$(FABLE_ENABLE_MANGA)</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
